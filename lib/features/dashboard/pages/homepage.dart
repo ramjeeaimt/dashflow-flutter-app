@@ -1,3 +1,4 @@
+import 'package:dashflow/features/task/task_page.dart';
 import 'package:flutter/material.dart';
 import 'package:dashflow/features/dashboard/pages/home_page_locations.dart';
 import 'package:iconsax/iconsax.dart';
@@ -100,7 +101,7 @@ class _DashboardPageState extends State<DashboardPage> {
       // debugPrint("Parsed $isoStr to $dt");
       return dt;
     } catch (e) {
-      print("Error parsing time: $e");
+      debugPrint("Error parsing time: $e");
       return null;
     }
   }
@@ -117,88 +118,109 @@ class _DashboardPageState extends State<DashboardPage> {
         final user = jsonDecode(userStr);
         final userId = user['id'];
 
-        setState(() {
-          employeeId = userId; // Setting it directly from user data
-          userName = _capitalize("${user['firstName'] ?? ''} ${user['lastName'] ?? ''}".trim());
-          if (userName.isEmpty) userName = "User";
-          userEmail = user['email'] ?? '';
-          if (user['roles'] != null && user['roles'].isNotEmpty) {
-            userRole = _capitalize(user['roles'][0]['name'] ?? "Employee");
-          }
-        });
+        if (mounted) {
+          setState(() {
+            employeeId = userId; // Setting it directly from user data
+            userName = _capitalize(
+              "${user['firstName'] ?? ''} ${user['lastName'] ?? ''}".trim(),
+            );
+            if (userName.isEmpty) userName = "User";
+            userEmail = user['email'] ?? '';
+            if (user['roles'] != null) {
+              if (user['roles'] is List && user['roles'].isNotEmpty) {
+                final firstRole = user['roles'][0];
+                if (firstRole is Map) {
+                  userRole = _capitalize(firstRole['name'] ?? "Employee");
+                } else {
+                  userRole = _capitalize(firstRole.toString());
+                }
+              } else if (user['roles'] is String) {
+                userRole = _capitalize(user['roles']);
+              }
+            }
+          });
+        }
 
         // Get today's attendance using the assigned employeeId
         if (employeeId != null) {
           final attendance = await ApiService.getTodayAttendance(employeeId!);
-          print("RAW ATTENDANCE DATA: $attendance"); // DEBUG LOG
+          debugPrint("RAW ATTENDANCE DATA: $attendance"); // DEBUG LOG
 
           if (attendance != null) {
             String? date = attendance['date'];
             String? checkInStr = attendance['checkInTime'];
             String? checkOutStr = attendance['checkOutTime'];
 
-            print("ID: ${attendance['id']}"); // DEBUG LOG
-            print(
+            debugPrint("ID: ${attendance['id']}"); // DEBUG LOG
+            debugPrint(
               "Date: $date, CheckIn: $checkInStr, CheckOut: $checkOutStr",
             ); // DEBUG LOG
 
             DateTime? checkIn = _parseUtcTime(date, checkInStr);
             DateTime? checkOut = _parseUtcTime(date, checkOutStr);
 
-            setState(() {
-              checkInDateTime = checkIn;
-              checkOutDateTime = checkOut;
+            if (mounted) {
+              setState(() {
+                checkInDateTime = checkIn;
+                checkOutDateTime = checkOut;
 
-              if (checkIn != null) {
-                clockInTime = DateFormat('hh:mm a').format(checkIn);
-              }
-              if (checkOut != null) {
-                clockOutTime = DateFormat('hh:mm a').format(checkOut);
-                attendanceStatus = "Completed";
+                if (checkIn != null) {
+                  clockInTime = DateFormat('hh:mm a').format(checkIn);
+                }
+                if (checkOut != null) {
+                  clockOutTime = DateFormat('hh:mm a').format(checkOut);
+                  attendanceStatus = "Completed";
 
-                // Calculate working hours
-                final duration = checkOut.difference(checkIn!);
-                final hours = duration.inHours;
-                final minutes = duration.inMinutes.remainder(60);
-                workingHours = "${hours}h ${minutes}m";
-              } else {
-                attendanceStatus = "Clock-Out";
-                attendanceId = attendance['id'];
-                print("Set attendanceId to $attendanceId"); // DEBUG LOG
-              }
-            });
+                  // Calculate working hours
+                  final duration = checkOut.difference(checkIn!);
+                  final hours = duration.inHours;
+                  final minutes = duration.inMinutes.remainder(60);
+                  workingHours = "${hours}h ${minutes}m";
+                } else {
+                  attendanceStatus = "Clock-Out";
+                  attendanceId = attendance['id'];
+                  debugPrint("Set attendanceId to $attendanceId"); // DEBUG LOG
+                }
+              });
+            }
           } else {
-            setState(() {
-              checkInDateTime = null;
-              checkOutDateTime = null;
-              attendanceStatus = "Clock-In";
-              clockInTime = "--:--";
-              clockOutTime = "--:--";
-              workingHours = "--h --m";
-            });
+            if (mounted) {
+              setState(() {
+                checkInDateTime = null;
+                checkOutDateTime = null;
+                attendanceStatus = "Clock-In";
+                clockInTime = "--:--";
+                clockOutTime = "--:--";
+                workingHours = "--h --m";
+              });
+            }
           }
 
           // Get Activity History
           final history = await ApiService.getAttendanceHistory(employeeId!);
-          setState(() {
-            activityHistory = history;
-          });
+          if (mounted) {
+            setState(() {
+              activityHistory = history;
+            });
+          }
         }
       }
     } catch (e) {
-      print("Error fetching attendance: $e");
+      debugPrint("Error fetching attendance: $e");
     } finally {
-      setState(() {
-        isLoading = false;
-      });
+      if (mounted) {
+        setState(() {
+          isLoading = false;
+        });
+      }
     }
   }
 
   Future<void> _doLogout() async {
-    print("User logging out..."); // Debug log
+    debugPrint("User logging out..."); // Debug log
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
-    print("SharedPreferences cleared.");
+    debugPrint("SharedPreferences cleared.");
     if (mounted) {
       Navigator.of(context).pushAndRemoveUntil(
         MaterialPageRoute(builder: (context) => const LoginScreen()),
@@ -225,7 +247,11 @@ class _DashboardPageState extends State<DashboardPage> {
                   color: Colors.red.shade50,
                   shape: BoxShape.circle,
                 ),
-                child: Icon(Iconsax.logout, color: Colors.red.shade400, size: 32),
+                child: Icon(
+                  Iconsax.logout,
+                  color: Colors.red.shade400,
+                  size: 32,
+                ),
               ),
               const SizedBox(height: 18),
               const Text(
@@ -253,7 +279,10 @@ class _DashboardPageState extends State<DashboardPage> {
                     child: OutlinedButton(
                       onPressed: () => Navigator.of(ctx).pop(false),
                       style: OutlinedButton.styleFrom(
-                        side: BorderSide(color: Colors.grey.shade300, width: 1.5),
+                        side: BorderSide(
+                          color: Colors.grey.shade300,
+                          width: 1.5,
+                        ),
                         padding: const EdgeInsets.symmetric(vertical: 13),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12),
@@ -387,33 +416,34 @@ class _DashboardPageState extends State<DashboardPage> {
     if (permission == LocationPermission.whileInUse ||
         permission == LocationPermission.always) {
       // Directly navigate
-      if (context.mounted) {
-        String preStatus = attendanceStatus;
-        await Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => LocationConfirmPage(
-              isCheckIn: attendanceStatus == "Clock-In",
-              employeeId: employeeId,
-              attendanceId: attendanceId,
-            ),
+      if (!mounted) return;
+      String preStatus = attendanceStatus;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => LocationConfirmPage(
+            isCheckIn: attendanceStatus == "Clock-In",
+            employeeId: employeeId,
+            attendanceId: attendanceId,
           ),
-        );
-        // fetch status when we return
-        await _fetchAttendanceStatus();
+        ),
+      );
+      // fetch status when we return
+      await _fetchAttendanceStatus();
 
-        // Show celebration if just checked out
-        if (preStatus == "Clock-Out" &&
-            attendanceStatus == "Completed" &&
-            mounted) {
-          showSnack("🎉 Workday completed. Total Working Time: $workingHours");
-        }
+      // Show celebration if just checked out
+      if (preStatus == "Clock-Out" &&
+          attendanceStatus == "Completed" &&
+          mounted) {
+        showSnack("🎉 Workday completed. Total Working Time: $workingHours");
       }
     } else {
-      setState(() {
-        isLoading = false; // Reset loading so they can interact again
-        isPopUpVisible = true;
-      });
+      if (mounted) {
+        setState(() {
+          isLoading = false; // Reset loading so they can interact again
+          isPopUpVisible = true;
+        });
+      }
     }
   }
 
@@ -451,7 +481,7 @@ class _DashboardPageState extends State<DashboardPage> {
           borderRadius: BorderRadius.circular(25),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withOpacity(0.1),
+              color: Colors.black.withValues(alpha: 0.1),
               blurRadius: 15,
               offset: const Offset(0, 5),
             ),
@@ -539,7 +569,7 @@ class _DashboardPageState extends State<DashboardPage> {
             borderRadius: BorderRadius.circular(10),
             child: LinearProgressIndicator(
               value: progress,
-              backgroundColor: Colors.white.withOpacity(0.2),
+              backgroundColor: Colors.white.withValues(alpha: 0.2),
               valueColor: AlwaysStoppedAnimation<Color>(
                 progress >= 1.0 ? Colors.greenAccent : Colors.white,
               ),
@@ -561,6 +591,7 @@ class _DashboardPageState extends State<DashboardPage> {
           SingleChildScrollView(
             child: Column(
               children: [
+
                 // Header Section
                 Container(
                   decoration: const BoxDecoration(
@@ -586,7 +617,9 @@ class _DashboardPageState extends State<DashboardPage> {
                         children: [
                           CircleAvatar(
                             radius: 25,
-                            backgroundColor: Colors.white.withOpacity(0.25),
+                            backgroundColor: Colors.white.withValues(
+                              alpha: 0.25,
+                            ),
                             child: Text(
                               userName
                                   .split(' ')
@@ -707,7 +740,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         onTap: () => Navigator.push(
                           context,
                           MaterialPageRoute(
-                            builder: (context) => const LeavesScreen(),
+                            builder: (context) => const LeaveScreen(),
                           ),
                         ),
                       ),
@@ -724,7 +757,12 @@ class _DashboardPageState extends State<DashboardPage> {
                       ActionIcon(
                         icon: Iconsax.task_square,
                         label: "Tasks",
-                        onTap: () => showSnack("Tasks clicked"),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (context) => const TaskPage(),
+                          ),
+                        ),
                       ),
                       ActionIcon(
                         icon: Iconsax.calendar_tick,
@@ -768,7 +806,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       borderRadius: BorderRadius.circular(20),
                       boxShadow: [
                         BoxShadow(
-                          color: Colors.orange.withOpacity(0.3),
+                          color: Colors.orange.withValues(alpha: 0.3),
                           blurRadius: 10,
                           offset: const Offset(0, 5),
                         ),
@@ -779,7 +817,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         Container(
                           padding: const EdgeInsets.all(12),
                           decoration: BoxDecoration(
-                            color: Colors.white.withOpacity(0.2),
+                            color: Colors.white.withValues(alpha: 0.2),
                             shape: BoxShape.circle,
                           ),
                           child: const Icon(
@@ -911,8 +949,9 @@ class _DashboardPageState extends State<DashboardPage> {
                             final rawDate = dateStr.contains('T')
                                 ? dateStr.split('T')[0]
                                 : dateStr;
-                            formattedDate = DateFormat('dd MMM yyyy')
-                                .format(DateTime.parse(rawDate));
+                            formattedDate = DateFormat(
+                              'dd MMM yyyy',
+                            ).format(DateTime.parse(rawDate));
                           } catch (_) {}
 
                           // Helper: parse time from date + time strings
@@ -945,8 +984,8 @@ class _DashboardPageState extends State<DashboardPage> {
                                 '${dur.inHours}h ${dur.inMinutes.remainder(60)}m';
                           }
 
-                          final status =
-                              (history['status'] ?? 'present').toString();
+                          final status = (history['status'] ?? 'present')
+                              .toString();
 
                           return _buildHistoryCard(
                             formattedDate,
@@ -976,9 +1015,11 @@ class _DashboardPageState extends State<DashboardPage> {
                   employeeId: employeeId,
                   attendanceId: attendanceId,
                   onClose: () {
-                    setState(() {
-                      isPopUpVisible = false;
-                    });
+                    if (mounted) {
+                      setState(() {
+                        isPopUpVisible = false;
+                      });
+                    }
                     // Refresh status after popup closes (assuming check-in/out might have happened)
                     _fetchAttendanceStatus();
                   },
@@ -1025,7 +1066,7 @@ class _DashboardPageState extends State<DashboardPage> {
         border: Border.all(color: Colors.grey.shade100),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.04),
+            color: Colors.black.withValues(alpha: 0.04),
             blurRadius: 8,
             offset: const Offset(0, 3),
           ),
@@ -1042,7 +1083,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   Container(
                     padding: const EdgeInsets.all(8),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF36617E).withOpacity(0.08),
+                      color: const Color(0xFF36617E).withValues(alpha: 0.08),
                       borderRadius: BorderRadius.circular(8),
                     ),
                     child: const Icon(
@@ -1063,10 +1104,12 @@ class _DashboardPageState extends State<DashboardPage> {
                 ],
               ),
               Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
                 decoration: BoxDecoration(
-                  color: statusColor.withOpacity(0.1),
+                  color: statusColor.withValues(alpha: 0.1),
                   borderRadius: BorderRadius.circular(20),
                 ),
                 child: Text(
@@ -1122,7 +1165,7 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
         decoration: BoxDecoration(
-          color: color.withOpacity(0.06),
+          color: color.withValues(alpha: 0.06),
           borderRadius: BorderRadius.circular(10),
         ),
         child: Column(
@@ -1134,10 +1177,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 const SizedBox(width: 3),
                 Text(
                   label,
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: Colors.grey.shade500,
-                  ),
+                  style: TextStyle(fontSize: 10, color: Colors.grey.shade500),
                 ),
               ],
             ),
@@ -1161,7 +1201,10 @@ class _DashboardPageState extends State<DashboardPage> {
     if (text.isEmpty) return text;
     return text
         .split(' ')
-        .map((w) => w.isEmpty ? w : w[0].toUpperCase() + w.substring(1).toLowerCase())
+        .map(
+          (w) =>
+              w.isEmpty ? w : w[0].toUpperCase() + w.substring(1).toLowerCase(),
+        )
         .join(' ');
   }
 

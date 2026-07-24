@@ -3,7 +3,6 @@ import 'package:flutter/services.dart';
 import 'package:iconsax/iconsax.dart';
 import 'package:dashflow/features/dashboard/pages/homepage.dart';
 import 'package:dashflow/features/activities/pages/activity.dart';
-import 'package:dashflow/features/projects/pages/projects_tab.dart';
 import 'package:dashflow/features/profile/pages/profile.dart';
 
 class BottomBarWidget extends StatefulWidget {
@@ -19,7 +18,7 @@ class _BottomBarWidgetState extends State<BottomBarWidget> {
   final List<Widget> screens = [
     const DashboardPage(),
     ActivityPage(),
-    const ProjectsTab(),
+    // const ProjectsTab(),
     const ProfilePage(),
   ];
 
@@ -43,9 +42,7 @@ class _BottomBarWidgetState extends State<BottomBarWidget> {
       context: context,
       barrierDismissible: false,
       builder: (ctx) => Dialog(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(24),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
         backgroundColor: Colors.white,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
@@ -56,7 +53,7 @@ class _BottomBarWidgetState extends State<BottomBarWidget> {
               Container(
                 padding: const EdgeInsets.all(18),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF36617E).withOpacity(0.08),
+                  color: const Color(0xFF36617E).withValues(alpha: 0.08),
                   shape: BoxShape.circle,
                 ),
                 child: const Icon(
@@ -163,10 +160,7 @@ class _BottomBarWidgetState extends State<BottomBarWidget> {
       },
       child: Scaffold(
         backgroundColor: Colors.white,
-        body: IndexedStack(
-          index: selectedIndex,
-          children: screens,
-        ),
+        body: IndexedStack(index: selectedIndex, children: screens),
         bottomNavigationBar: BottomNavigationBar(
           currentIndex: selectedIndex,
           selectedItemColor: const Color(0xFF36617E),
@@ -187,11 +181,11 @@ class _BottomBarWidgetState extends State<BottomBarWidget> {
               activeIcon: Icon(Iconsax.clock5),
               label: 'Activity',
             ),
-            BottomNavigationBarItem(
-              icon: Icon(Iconsax.folder_2),
-              activeIcon: Icon(Iconsax.folder_25),
-              label: 'Projects',
-            ),
+            // BottomNavigationBarItem(
+            //   icon: Icon(Iconsax.folder_2),
+            //   activeIcon: Icon(Iconsax.folder_25),
+            //   label: 'Projects',
+            // ),
             BottomNavigationBarItem(
               icon: Icon(Iconsax.profile_circle),
               activeIcon: Icon(Iconsax.profile_circle5),
