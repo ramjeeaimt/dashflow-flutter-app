@@ -1173,4 +1173,39 @@ class ApiService {
       }
     }
   }
+
+  // --- Notifications ---
+
+  /// The current user's notifications (task assignments, updates, etc).
+  /// Returns newest-first; each item is normalised to a plain map.
+  static Future<List<dynamic>> getMyNotifications() async {
+    final url = Uri.parse('$baseUrl/notifications/mine');
+    final headers = await _getHeaders();
+    _logRequest('GET', url, headers: headers);
+    try {
+      final response = await http.get(url, headers: headers);
+      _logResponse('GET', url, response);
+      await _handleUnauthorized(response);
+      if (response.statusCode == 200) {
+        final data = _extractData(jsonDecode(response.body));
+        return data is List ? data : [];
+      }
+      return [];
+    } catch (e) {
+      _logger.e('❌ [API ERROR] getMyNotifications: $e');
+      return [];
+    }
+  }
+
+  /// Mark every notification for the current user as read.
+  static Future<void> markAllNotificationsRead() async {
+    final url = Uri.parse('$baseUrl/notifications/mark-read');
+    final headers = await _getHeaders();
+    try {
+      final response = await http.post(url, headers: headers);
+      await _handleUnauthorized(response);
+    } catch (e) {
+      _logger.e('❌ [API ERROR] markAllNotificationsRead: $e');
+    }
+  }
 }

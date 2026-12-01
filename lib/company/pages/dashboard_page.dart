@@ -122,6 +122,10 @@ class DashboardPage extends StatelessWidget {
               title: const Text("Notifications"),
               onTap: () {
                 Navigator.pop(context);
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const NotificationsPage()),
+                );
               },
             ),
             ListTile(
