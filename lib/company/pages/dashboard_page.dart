@@ -1,15 +1,81 @@
+import 'dart:convert';
+
 import 'package:dashflow/company/pages/company_profile_page.dart';
 import 'package:dashflow/company/pages/employees_page.dart';
 import 'package:dashflow/company/pages/finance_dashboard_page.dart';
-import 'package:dashflow/company/pages/my_attendance.dart';
 import 'package:dashflow/company/pages/my_attendance_page.dart';
 import 'package:dashflow/company/pages/my_leaves_page.dart';
 import 'package:dashflow/company/pages/notifications_page.dart';
-import 'package:dashflow/features/leaves/pages/leaves_screen.dart';
+import 'package:dashflow/core/api/api_service.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
-class DashboardPage extends StatelessWidget {
+class DashboardPage extends StatefulWidget {
   const DashboardPage({super.key});
+
+  @override
+  State<DashboardPage> createState() => _DashboardPageState();
+}
+
+class _DashboardPageState extends State<DashboardPage> {
+  int _totalEmployees = 0;
+  int _presentToday = 0;
+  int _tasksCompleted = 0;
+  int _productivityScore = 0;
+  String _userName = 'there';
+  bool _metricsReady = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadMetrics();
+  }
+
+  int _asInt(dynamic value) {
+    if (value is int) return value;
+    if (value is num) return value.round();
+    return int.tryParse('$value') ?? 0;
+  }
+
+  Future<void> _loadMetrics() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final userStr = prefs.getString('user');
+      String? companyId;
+      var userName = _userName;
+      if (userStr != null) {
+        final user = jsonDecode(userStr);
+        if (user is Map) {
+          final company = user['company'];
+          if (company is Map) {
+            companyId = company['id']?.toString();
+          }
+          final name =
+              '${user['firstName'] ?? ''} ${user['lastName'] ?? ''}'.trim();
+          if (name.isNotEmpty) userName = name;
+        }
+      }
+      if (companyId == null) {
+        if (mounted) setState(() => _userName = userName);
+        return;
+      }
+      final metrics = await ApiService.getDashboardMetrics(companyId);
+      if (!mounted) return;
+      setState(() {
+        _userName = userName;
+        _totalEmployees = _asInt(metrics['totalEmployees']);
+        _presentToday = _asInt(metrics['presentToday']);
+        _tasksCompleted = _asInt(metrics['tasksCompleted']);
+        _productivityScore = _asInt(metrics['avgProductivity']);
+        _metricsReady = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to load dashboard metrics: $e')),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -64,7 +130,7 @@ class DashboardPage extends StatelessWidget {
               onTap: () {
                 Navigator.push(
                   context,
-                  MaterialPageRoute(builder: (_) => const EmployeePage()),
+                  MaterialPageRoute(builder: (_) => const EmployeesPage()),
                 );
               },
             ),
@@ -172,7 +238,7 @@ class DashboardPage extends StatelessWidget {
           } else if (index == 1) {
             Navigator.push(
               context,
-              MaterialPageRoute(builder: (_) => const EmployeePage()),
+              MaterialPageRoute(builder: (_) => const EmployeesPage()),
             );
           } else if (index == 2) {
             Navigator.push(
@@ -261,10 +327,13 @@ class DashboardPage extends StatelessWidget {
 
               const SizedBox(height: 30),
 
-              const Text(
-                "Welcome back, Pritam",
-                style: TextStyle(fontSize: 38, fontWeight: FontWeight.bold),
-              ),
+                      Text(
+                        "Welcome back, $_userName",
+                        style: const TextStyle(
+                          fontSize: 38,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
 
               const SizedBox(height: 8),
 
@@ -281,8 +350,8 @@ class DashboardPage extends StatelessWidget {
                     child: _infoCard(
                       icon: Icons.groups_2_outlined,
                       title: "Total Employees",
-                      value: "1,284",
-                      badge: "+4%",
+                      value: _metricsReady ? "$_totalEmployees" : "—",
+                      badge: _metricsReady ? "$_tasksCompleted tasks" : "…",
                       badgeColor: Colors.blue.shade100,
                       badgeTextColor: Colors.blue,
                       borderColor: Colors.blue,
@@ -293,8 +362,8 @@ class DashboardPage extends StatelessWidget {
                     child: _infoCard(
                       icon: Icons.person_search_outlined,
                       title: "Active Personnel",
-                      value: "942",
-                      badge: "Live",
+                      value: _metricsReady ? "$_presentToday" : "—",
+                      badge: _metricsReady ? "$_productivityScore%" : "Live",
                       badgeColor: Colors.green.shade100,
                       badgeTextColor: Colors.green,
                       borderColor: Colors.green,

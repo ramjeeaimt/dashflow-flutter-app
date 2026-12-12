@@ -38,12 +38,35 @@ class _NotificationsPageState extends State<NotificationsPage> {
   }
 
   Future<void> _markAllRead() async {
-    await ApiService.markAllNotificationsRead();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Marked all as read')),
-    );
-    _load();
+    try {
+      await ApiService.markAllNotificationsRead();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Marked all as read')),
+      );
+      _load();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not mark notifications read')),
+      );
+    }
+  }
+
+  Future<void> _clearAll() async {
+    try {
+      await ApiService.clearNotifications();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Notifications cleared')),
+      );
+      _load();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not clear notifications')),
+      );
+    }
   }
 
   @override
@@ -52,12 +75,18 @@ class _NotificationsPageState extends State<NotificationsPage> {
       appBar: AppBar(
         title: const Text('Notifications'),
         actions: [
-          if (_items.isNotEmpty)
+          if (_items.isNotEmpty) ...[
             IconButton(
               tooltip: 'Mark all read',
               icon: const Icon(Icons.done_all_rounded),
               onPressed: _markAllRead,
             ),
+            IconButton(
+              tooltip: 'Clear all',
+              icon: const Icon(Icons.delete_outline_rounded),
+              onPressed: _clearAll,
+            ),
+          ],
         ],
       ),
       body: RefreshIndicator(

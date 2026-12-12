@@ -1,9 +1,9 @@
-export '../../core/api/api_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:dio/dio.dart';
+import 'models.dart';
 
 class ApiService {
-  static const String BASE_URL = 'http://192.168.1.16:5002/api';
+  static const String BASE_URL = 'https://dashflow-backend.vercel.app/api';
 
   late Dio _dio;
   late SharedPreferences _prefs;
@@ -361,4 +361,61 @@ class ApiService {
     final token = await getToken();
     return token != null && token.isNotEmpty;
   }
+
+  String _dioMessage(DioException e) {
+    final data = e.response?.data;
+    if (data is Map && data['message'] != null) {
+      return data['message'].toString();
+    }
+    return e.message ?? 'Request failed';
+  }
+
+  /// Generic JSON helpers used by leave and other company services.
+  Future<dynamic> _send(String method, String path, [dynamic body]) async {
+    final parsed = Uri.parse(path);
+    final query = parsed.queryParameters.isEmpty
+        ? null
+        : parsed.queryParameters;
+    try {
+      final Response<dynamic> response;
+      if (method == 'GET') {
+        response = await _dio.get(parsed.path, queryParameters: query);
+      } else if (method == 'POST') {
+        response = await _dio.post(
+          parsed.path,
+          data: body,
+          queryParameters: query,
+        );
+      } else if (method == 'PATCH') {
+        response = await _dio.patch(
+          parsed.path,
+          data: body,
+          queryParameters: query,
+        );
+      } else if (method == 'DELETE') {
+        response = await _dio.delete(parsed.path, queryParameters: query);
+      } else {
+        throw ApiException(
+          message: 'Unsupported method $method',
+          errorCode: 'API_ERROR',
+        );
+      }
+      return response.data;
+    } on DioException catch (e) {
+      throw ApiException(
+        message: _dioMessage(e),
+        statusCode: e.response?.statusCode,
+        errorCode: 'API_ERROR',
+      );
+    }
+  }
+
+  Future<dynamic> get(String path) => _send('GET', path);
+
+  Future<dynamic> post(String path, dynamic body) => _send('POST', path, body);
+
+  Future<dynamic> patch(String path, dynamic body) => _send('PATCH', path, body);
+
+  Future<dynamic> delete(String path) => _send('DELETE', path);
+
 }
