@@ -1,6 +1,6 @@
-import 'package:dashflow/company/pages/dashboard_page.dart';
 import 'package:flutter/material.dart';
 import 'package:dashflow/core/theme/app_theme.dart';
+import 'package:dashflow/core/setup/splash_screen.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_maps_flutter_platform_interface/google_maps_flutter_platform_interface.dart';
 import 'package:google_maps_flutter_android/google_maps_flutter_android.dart';
@@ -34,7 +34,7 @@ class MyApp extends StatelessWidget {
       title: 'Dashflow',
       theme: AppTheme.light,
       debugShowCheckedModeBanner: false,
-      home: DashboardPage(),
+      home: const SplashScreen(),
     );
   }
 }
