@@ -2,11 +2,13 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/core/notifications/task_alarm.dart';
 import 'package:dashflow/core/theme/app_colors.dart';
 import 'package:dashflow/features/task/task_details.dart';
 
 class TaskPage extends StatefulWidget {
-  const TaskPage({super.key});
+  final String? focusTaskId;
+  const TaskPage({super.key, this.focusTaskId});
 
   @override
   State<TaskPage> createState() => _TaskPageState();
@@ -22,7 +24,9 @@ class _TaskPageState extends State<TaskPage> {
   final titleController = TextEditingController();
   final subtitleController = TextEditingController();
   String _newPriority = 'medium';
+  DateTime? _dueDate;
   bool _submitting = false;
+  bool _openedFocus = false;
 
   @override
   void initState() {
@@ -62,6 +66,7 @@ class _TaskPageState extends State<TaskPage> {
       final fetchedTasks = await ApiService.fetchTasksByCompany(_companyId!);
       if (!mounted) return;
       setState(() => _tasks = fetchedTasks);
+      _openFocusedTask();
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = e.toString().replaceAll('Exception: ', ''));
@@ -86,10 +91,13 @@ class _TaskPageState extends State<TaskPage> {
     setState(() => task['status'] = value ? 'COMPLETED' : 'PENDING');
 
     try {
-      await ApiService.updateTask(
+      final result = await ApiService.updateTask(
         taskId: taskId.toString(),
         status: value ? 'COMPLETED' : 'PENDING',
       );
+      if (result['synced'] == true) {
+        await TaskAlarm.onTaskStatusChanged();
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => task['status'] = originalStatus); // revert
@@ -117,6 +125,11 @@ class _TaskPageState extends State<TaskPage> {
         status: 'PENDING',
         priority: _newPriority,
         assigneeId: _employeeId, // owns the task when we know who "I" am
+        dueDate: _dueDate == null
+            ? null
+            : '${_dueDate!.year.toString().padLeft(4, '0')}-'
+                '${_dueDate!.month.toString().padLeft(2, '0')}-'
+                '${_dueDate!.day.toString().padLeft(2, '0')}',
       );
 
       titleController.clear();
@@ -125,6 +138,7 @@ class _TaskPageState extends State<TaskPage> {
 
       if (mounted) Navigator.pop(context); // close the sheet
       _showSnack('Task created.', isError: false);
+      await TaskAlarm.pull(presentIfActive: true);
       await _loadCompanyAndTasks();
     } catch (e) {
       _showSnack(e.toString().replaceAll('Exception: ', ''), isError: true);
@@ -150,7 +164,69 @@ class _TaskPageState extends State<TaskPage> {
     );
   }
 
+  void _openFocusedTask() {
+    final id = widget.focusTaskId;
+    if (_openedFocus || id == null || id.isEmpty) return;
+    dynamic match;
+    for (final task in _tasks) {
+      final taskId = (task['id'] ?? task['_id'])?.toString();
+      if (taskId == id) {
+        match = task;
+        break;
+      }
+    }
+    if (match == null) return;
+    _openedFocus = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _openDetails(match);
+    });
+  }
+
+  void _openDetails(dynamic task) {
+    final completed = _isTaskCompleted(task);
+    final priority = task['priority']?.toString();
+    final assignee = task['assignee'] is Map
+        ? '${task['assignee']['firstName'] ?? ''} ${task['assignee']['lastName'] ?? ''}'.trim()
+        : (task['assigneeName']?.toString() ?? '');
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => TaskDetailsPage(
+          title: task['title'] ?? 'No title',
+          description: task['description'] ?? 'No description',
+          completed: completed,
+          priority: priority,
+          dueDate: task['dueDate']?.toString() ?? task['deadline']?.toString(),
+          assigneeName: assignee.isEmpty ? null : assignee,
+          onStatusChanged: (done) => _toggleTaskStatus(task, done),
+        ),
+      ),
+    );
+  }
+
+  String _dueLabel(DateTime date) {
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    return '${months[date.month - 1]} ${date.day}, ${date.year}';
+  }
+
+  Future<void> _pickDueDate(StateSetter setSheet) async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _dueDate ?? now,
+      firstDate: now.subtract(const Duration(days: 30)),
+      lastDate: DateTime(now.year + 3),
+    );
+    if (picked == null) return;
+    setSheet(() => _dueDate = picked);
+  }
+
   void _showAddTaskSheet() {
+    _dueDate ??= DateTime.now();
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -242,7 +318,42 @@ class _TaskPageState extends State<TaskPage> {
                       );
                     }).toList(),
                   ),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: 16),
+                  const Text('Due date',
+                      style: TextStyle(
+                          color: AppColors.mutedForeground,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500)),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () => _pickDueDate(setSheet),
+                          icon: const Icon(Icons.alarm_rounded, size: 18),
+                          label: Text(
+                            _dueDate == null
+                                ? 'No reminder'
+                                : 'Rings ${_dueLabel(_dueDate!)}',
+                          ),
+                        ),
+                      ),
+                      if (_dueDate != null) ...[
+                        const SizedBox(width: 8),
+                        IconButton(
+                          onPressed: () => setSheet(() => _dueDate = null),
+                          icon: const Icon(Icons.close_rounded),
+                          tooltip: 'No reminder',
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Once it is due, the phone keeps ringing until the task is finished — even if the app is closed.',
+                    style: TextStyle(color: AppColors.mutedForeground, fontSize: 12, height: 1.35),
+                  ),
+                  const SizedBox(height: 20),
                   SizedBox(
                     width: double.infinity,
                     height: 50,
@@ -366,9 +477,6 @@ class _TaskPageState extends State<TaskPage> {
   Widget _buildTaskTile(dynamic task) {
     final completed = _isTaskCompleted(task);
     final priority = task['priority']?.toString();
-    final assignee = task['assignee'] is Map
-        ? '${task['assignee']['firstName'] ?? ''} ${task['assignee']['lastName'] ?? ''}'.trim()
-        : (task['assigneeName']?.toString() ?? '');
 
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -381,19 +489,7 @@ class _TaskPageState extends State<TaskPage> {
         color: Colors.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(12),
-          onTap: () => Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (_) => TaskDetailsPage(
-                title: task['title'] ?? 'No title',
-                description: task['description'] ?? 'No description',
-                completed: completed,
-                priority: priority,
-                dueDate: task['dueDate']?.toString() ?? task['deadline']?.toString(),
-                assigneeName: assignee.isEmpty ? null : assignee,
-              ),
-            ),
-          ),
+          onTap: () => _openDetails(task),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: Row(

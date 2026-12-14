@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:iconsax/iconsax.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:dashflow/core/notifications/push_notifications.dart';
 import 'package:dashflow/features/auth/pages/login_screen.dart';
 import 'package:dashflow/features/payslip/pages/payslip_list_screen.dart';
 import 'package:dashflow/core/archive/screens/archive_screen.dart';
@@ -81,6 +82,7 @@ class _ProfilePageState extends State<ProfilePage> {
   }
 
   Future<void> _doLogout() async {
+    await PushNotifications.unregister();
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
     if (mounted) {

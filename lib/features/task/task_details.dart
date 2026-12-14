@@ -8,6 +8,7 @@ class TaskDetailsPage extends StatelessWidget {
   final String? priority;
   final String? dueDate;
   final String? assigneeName;
+  final ValueChanged<bool>? onStatusChanged;
   const TaskDetailsPage({
     super.key,
     required this.title,
@@ -16,6 +17,7 @@ class TaskDetailsPage extends StatelessWidget {
     this.priority,
     this.dueDate,
     this.assigneeName,
+    this.onStatusChanged,
   });
 
   static const _months = [
@@ -94,6 +96,26 @@ class TaskDetailsPage extends StatelessWidget {
                 ),
               ),
             ),
+            if (onStatusChanged != null) ...[
+              const SizedBox(height: 20),
+              SizedBox(
+                width: double.infinity,
+                height: 50,
+                child: ElevatedButton.icon(
+                  onPressed: () => onStatusChanged!(!completed),
+                  icon: Icon(completed ? Icons.refresh_rounded : Icons.check_rounded),
+                  label: Text(completed ? 'Reopen task' : 'Mark finished'),
+                ),
+              ),
+              if (!completed)
+                const Padding(
+                  padding: EdgeInsets.only(top: 8),
+                  child: Text(
+                    'The ringing reminder stops once this task is finished.',
+                    style: TextStyle(color: AppColors.mutedForeground, fontSize: 12),
+                  ),
+                ),
+            ],
             const SizedBox(height: 20),
             _sectionLabel('Details'),
             const SizedBox(height: 8),

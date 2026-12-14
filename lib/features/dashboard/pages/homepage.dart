@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:dashflow/features/dashboard/pages/home_page_locations.dart';
 import 'package:iconsax/iconsax.dart';
 import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/core/notifications/push_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:convert';
 import 'dart:async';
@@ -218,6 +219,7 @@ class _DashboardPageState extends State<DashboardPage> {
 
   Future<void> _doLogout() async {
     debugPrint("User logging out..."); // Debug log
+    await PushNotifications.unregister();
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
     debugPrint("SharedPreferences cleared.");

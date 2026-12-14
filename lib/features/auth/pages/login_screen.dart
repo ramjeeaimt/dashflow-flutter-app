@@ -2,6 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:dashflow/features/auth/pages/account_activate_screen.dart';
 import 'package:dashflow/features/auth/pages/forgot_password_screen.dart';
 import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/core/notifications/push_notifications.dart';
+import 'package:dashflow/core/notifications/arrival_alert.dart';
+import 'package:dashflow/core/notifications/task_alarm.dart';
 import 'package:dashflow/shared/components/bottom_bar.dart';
 
 class LoginScreen extends StatefulWidget {
@@ -149,6 +152,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
                             try {
                               await ApiService.login(email, password);
+                              await PushNotifications.syncWithAccount();
                               if (context.mounted) {
                                 Navigator.pushReplacement(
                                   context,
@@ -156,6 +160,10 @@ class _LoginScreenState extends State<LoginScreen> {
                                     builder: (context) => const BottomBarWidget(),
                                   ),
                                 );
+                                WidgetsBinding.instance.addPostFrameCallback((_) {
+                                  TaskAlarm.markNavigationReady();
+                                  ArrivalAlert.flush();
+                                });
                               }
                             } catch (e) {
                               if (context.mounted) {
