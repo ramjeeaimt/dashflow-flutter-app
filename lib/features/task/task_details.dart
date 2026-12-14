@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/core/notifications/task_alarm.dart';
 import 'package:dashflow/core/theme/app_colors.dart';
 
 class TaskDetailsPage extends StatefulWidget {
@@ -68,10 +69,13 @@ class _TaskDetailsPageState extends State<TaskDetailsPage> {
     });
 
     try {
-      await ApiService.updateTask(
+      final result = await ApiService.updateTask(
         taskId: widget.taskId,
         status: newStatus,
       );
+      if (result['synced'] == true) {
+        await TaskAlarm.onTaskStatusChanged();
+      }
       _showSnack("Status updated to ${newStatus.toUpperCase()}", isError: false);
     } catch (e) {
       debugPrint("Error updating task status: $e");
@@ -425,6 +429,13 @@ class _TaskDetailsPageState extends State<TaskDetailsPage> {
                 ),
               );
             }),
+          ),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 14, 16, 0),
+            child: Text(
+              'Marking this task done stops the ringing reminder.',
+              style: TextStyle(color: AppColors.mutedForeground, fontSize: 12),
+            ),
           ),
         ],
       ),

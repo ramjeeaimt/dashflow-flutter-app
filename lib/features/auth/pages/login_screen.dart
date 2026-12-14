@@ -3,6 +3,9 @@ import 'dart:convert';
 import 'package:dashflow/features/auth/pages/account_activate_screen.dart';
 import 'package:dashflow/features/auth/pages/forgot_password_screen.dart';
 import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/core/notifications/arrival_alert.dart';
+import 'package:dashflow/core/notifications/push_notifications.dart';
+import 'package:dashflow/core/notifications/task_alarm.dart';
 import 'package:dashflow/shared/components/bottom_bar.dart';
 import 'package:dashflow/features/admin/shared/admin_bottom_bar.dart';
 import 'package:dashflow/features/admin/users/models/user_model.dart';
@@ -151,12 +154,13 @@ class _LoginScreenState extends State<LoginScreen> {
 
                             try {
                               final data = await ApiService.login(email, password);
+                              await PushNotifications.syncWithAccount();
                               if (context.mounted) {
                                 String role = 'employee';
                                 if (data['user'] != null) {
                                   role = UserModel.fromJson(data['user']).role.toLowerCase();
                                 }
-                                
+
                                 if (role == 'admin') {
                                   Navigator.pushReplacement(
                                     context,
@@ -172,6 +176,10 @@ class _LoginScreenState extends State<LoginScreen> {
                                     ),
                                   );
                                 }
+                                WidgetsBinding.instance.addPostFrameCallback((_) {
+                                  TaskAlarm.markNavigationReady();
+                                  ArrivalAlert.flush();
+                                });
                               }
                             } catch (e) {
                               if (context.mounted) {

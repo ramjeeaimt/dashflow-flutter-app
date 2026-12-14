@@ -2,11 +2,13 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/core/notifications/task_alarm.dart';
 import 'package:dashflow/core/theme/app_colors.dart';
 import 'package:dashflow/features/task/task_details.dart';
 
 class TaskPage extends StatefulWidget {
-  const TaskPage({super.key});
+  final String? focusTaskId;
+  const TaskPage({super.key, this.focusTaskId});
 
   @override
   State<TaskPage> createState() => _TaskPageState();
@@ -22,6 +24,8 @@ class _TaskPageState extends State<TaskPage> {
 
   final titleController = TextEditingController();
   final subtitleController = TextEditingController();
+
+  bool _openedFocus = false;
 
   final List<Map<String, String>> _projects = [
     {'id': 'crm-redesign', 'name': 'CRM Dashboard Redesign'},
@@ -54,6 +58,7 @@ class _TaskPageState extends State<TaskPage> {
           setState(() {
             _tasks = fetchedTasks;
           });
+          _openFocusedTask();
         } else {
           debugPrint("companyId not found in user object: $user");
         }
@@ -133,10 +138,13 @@ class _TaskPageState extends State<TaskPage> {
     });
     
     try {
-      await ApiService.updateTask(
+      final result = await ApiService.updateTask(
         taskId: taskId.toString(),
         status: newStatus,
       );
+      if (result['synced'] == true) {
+        await TaskAlarm.onTaskStatusChanged();
+      }
       _loadCompanyAndTasks(); // Reload to sync with server/cache state
     } catch (e) {
       debugPrint("Error updating task: $e");
@@ -198,6 +206,48 @@ class _TaskPageState extends State<TaskPage> {
     return null;
   }
 
+  void _openFocusedTask() {
+    final id = widget.focusTaskId;
+    if (_openedFocus || id == null || id.isEmpty) return;
+    dynamic match;
+    for (final task in _tasks) {
+      final taskId = (task['id'] ?? task['_id'])?.toString();
+      if (taskId == id) {
+        match = task;
+        break;
+      }
+    }
+    if (match == null) return;
+    _openedFocus = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final task = match;
+      final completed = _isTaskCompleted(task);
+      final assignee = _getAssignee(task);
+      final assigneeName = assignee != null
+          ? '${assignee['firstName'] ?? ''} ${assignee['lastName'] ?? ''}'.trim()
+          : (task['assigneeName']?.toString() ?? '');
+      final projId = task['projectId']?.toString();
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => TaskDetailsPage(
+            taskId: (task['id'] ?? task['_id'] ?? '').toString(),
+            title: task['title'] ?? 'No Title',
+            description: task['description'] ?? 'No Description',
+            completed: completed,
+            priority: task['priority']?.toString(),
+            dueDate: task['dueDate']?.toString() ?? task['deadline']?.toString(),
+            assigneeName: assigneeName.isEmpty ? null : assigneeName,
+            projectName: _getProjectName(projId),
+            status: task['status']?.toString(),
+          ),
+        ),
+      );
+      if (mounted) _loadCompanyAndTasks();
+    });
+  }
+
   List<dynamic> get _filteredTasks {
     if (_statusFilter == 'all') return _tasks;
     return _tasks.where((task) {
@@ -217,7 +267,7 @@ class _TaskPageState extends State<TaskPage> {
     String selectedPriority = 'medium';
     String? selectedProjectId;
     String? selectedAssigneeId;
-    DateTime? selectedDueDate;
+    DateTime? selectedDueDate = DateTime.now();
 
     showModalBottomSheet(
       context: context,
@@ -316,6 +366,7 @@ class _TaskPageState extends State<TaskPage> {
                 }
                 
                 _showSnack("Task added successfully!", isError: false);
+                await TaskAlarm.pull(presentIfActive: true);
                 _loadCompanyAndTasks();
               } catch (e) {
                 if (context.mounted) Navigator.pop(context); // Pop loading dialog
@@ -616,7 +667,7 @@ class _TaskPageState extends State<TaskPage> {
 
                     // Due Date Picker
                     const Text(
-                      "Due Date (Optional)",
+                      "Due Date",
                       style: TextStyle(color: Color(0xFF475569), fontWeight: FontWeight.bold, fontSize: 13),
                     ),
                     const SizedBox(height: 8),
@@ -646,7 +697,20 @@ class _TaskPageState extends State<TaskPage> {
                         ),
                       ),
                     ),
-                    const SizedBox(height: 24),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'Once it is due, the phone keeps ringing until the task is finished — even if the app is closed.',
+                      style: TextStyle(color: Color(0xFF64748B), fontSize: 12, height: 1.35),
+                    ),
+                    if (selectedDueDate != null)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton(
+                          onPressed: () => setSheetState(() => selectedDueDate = null),
+                          child: const Text('No reminder'),
+                        ),
+                      ),
+                    const SizedBox(height: 12),
 
                     // Submit Button
                     SizedBox(

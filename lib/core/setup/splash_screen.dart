@@ -2,6 +2,10 @@
 
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:dashflow/company/pages/notifications_page.dart';
+import 'package:dashflow/core/notifications/push_notifications.dart';
+import 'package:dashflow/core/notifications/arrival_alert.dart';
+import 'package:dashflow/core/notifications/task_alarm.dart';
 import 'package:dashflow/core/setup/onboarding_screen.dart';
 import 'package:dashflow/shared/components/bottom_bar.dart';
 
@@ -52,10 +56,22 @@ class _SplashScreenState extends State<SplashScreen>
     if (!mounted) return;
 
     if (token != null && token.isNotEmpty) {
-      Navigator.pushReplacement(
-        context,
+      await PushNotifications.syncWithAccount();
+      if (!mounted) return;
+      final nav = Navigator.of(context);
+      nav.pushReplacement(
         MaterialPageRoute(builder: (_) => const BottomBarWidget()),
       );
+      if (PushNotifications.openInboxOnLaunch) {
+        PushNotifications.openInboxOnLaunch = false;
+        nav.push(
+          MaterialPageRoute(builder: (_) => const NotificationsPage()),
+        );
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        TaskAlarm.markNavigationReady();
+        ArrivalAlert.flush();
+      });
     } else {
       Navigator.pushReplacement(
         context,

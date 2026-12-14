@@ -3,6 +3,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/material.dart';
 import 'package:dashflow/main.dart';
+import 'package:dashflow/core/notifications/push_notifications.dart';
 import 'package:dashflow/features/auth/pages/login_screen.dart';
 import 'package:logger/logger.dart';
 
@@ -168,6 +169,40 @@ class ApiService {
     return mockResponseData;
   }
 
+  static Future<void> saveFcmToken(
+    String token,
+    String platform,
+    String deviceId,
+  ) async {
+    final url = Uri.parse('$baseUrl/notifications/fcm-token');
+    final headers = await _getHeaders();
+    final body = jsonEncode({
+      'token': token,
+      'platform': platform,
+      'deviceId': deviceId,
+    });
+    try {
+      final response = await http.post(url, headers: headers, body: body);
+      _logResponse('POST', url, response);
+    } catch (e) {
+      _logger.e('❌ [API ERROR] saveFcmToken: $e');
+    }
+  }
+
+  static Future<void> removeFcmToken(String token) async {
+    final url = Uri.parse('$baseUrl/notifications/fcm-token');
+    final headers = await _getHeaders();
+    try {
+      final response = await http.delete(
+        url,
+        headers: headers,
+        body: jsonEncode({'token': token}),
+      );
+      _logResponse('DELETE', url, response);
+    } catch (e) {
+      _logger.e('❌ [API ERROR] removeFcmToken: $e');
+    }
+  }
 
   static void _showBypassSnackBar(String message) {
     try {
@@ -204,6 +239,7 @@ class ApiService {
   static Future<void> _handleUnauthorized(http.Response response) async {
     if (response.statusCode == 401) {
       _logger.w('⚠️ [AUTH] 401 Unauthorized - Logging out...');
+      await PushNotifications.unregister();
       final prefs = await SharedPreferences.getInstance();
       await prefs.clear();
 
@@ -757,6 +793,26 @@ class ApiService {
     }
   }
 
+  /// Due, unfinished tasks that should be ringing for the signed-in user.
+  /// Null when the server cannot be reached — the caller should keep the alarm.
+  static Future<Map<String, dynamic>?> fetchTaskAlarm() async {
+    final url = Uri.parse('$baseUrl/projects/tasks/alarm');
+    final headers = await _getHeaders();
+    try {
+      final response = await http
+          .get(url, headers: headers)
+          .timeout(const Duration(seconds: 8));
+      await _handleUnauthorized(response);
+      if (response.statusCode != 200) return null;
+      final extracted = _extractData(jsonDecode(response.body));
+      if (extracted is Map) return Map<String, dynamic>.from(extracted);
+      return null;
+    } catch (e) {
+      _logger.w('Task alarm status unavailable: $e');
+      return null;
+    }
+  }
+
   static Future<Map<String, dynamic>> updateTask({
     required String taskId,
     String? status,
@@ -780,7 +836,12 @@ class ApiService {
 
       if (response.statusCode == 200) {
         final responseData = jsonDecode(response.body);
-        return _extractData(responseData) as Map<String, dynamic>;
+        final extracted = _extractData(responseData);
+        final map = extracted is Map
+            ? Map<String, dynamic>.from(extracted)
+            : <String, dynamic>{'id': taskId};
+        map['synced'] = true;
+        return map;
       } else {
         _logger.w(
           '⚠️ Server error ${response.statusCode} in updateTask - Simulating locally',
@@ -795,7 +856,7 @@ class ApiService {
 
         _showBypassSnackBar('Simulated task update: status set to $status!');
 
-        final Map<String, dynamic> res = {'id': taskId};
+        final Map<String, dynamic> res = {'id': taskId, 'synced': false};
         if (status != null) res['status'] = status;
         if (priority != null) res['priority'] = priority;
         return res;
