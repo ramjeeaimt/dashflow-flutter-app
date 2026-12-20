@@ -11,10 +11,29 @@ import 'package:dashflow/company/pages/notifications_page.dart';
 import 'package:dashflow/core/notifications/task_alarm.dart';
 import 'package:dashflow/core/theme/app_colors.dart';
 import 'package:dashflow/features/payslip/pages/payslip_list_screen.dart';
+import 'package:dashflow/features/task/new_task_alert_screen.dart';
 import 'package:dashflow/features/task/task_page.dart';
 import 'package:dashflow/main.dart';
 
 const _pendingKey = 'arrival_pending';
+
+/// Android Notification.FLAG_INSISTENT: repeat the sound until the user acts.
+const _flagInsistent = 4;
+
+const _taskAssignAlarmChannelId = 'dashflow_task_assign_alarm_v2';
+const _taskAssignAlarmNotificationId = 73011;
+
+final _taskAssignAlarmChannel = AndroidNotificationChannel(
+  _taskAssignAlarmChannelId,
+  'New task alarm',
+  description: 'Continuous ring and vibration when a new task is assigned',
+  importance: Importance.max,
+  playSound: true,
+  sound: const RawResourceAndroidNotificationSound('tone_task'),
+  enableVibration: true,
+  vibrationPattern: Int64List.fromList([0, 800, 400, 800, 400, 800]),
+  audioAttributesUsage: AudioAttributesUsage.alarm,
+);
 
 /// A one-time "you received something" alert. Salary slips, new tasks, and
 /// other updates each use their own sound, their own vibration, and a card
@@ -22,6 +41,51 @@ const _pendingKey = 'arrival_pending';
 class ArrivalAlert {
   static bool _visible = false;
   static _ArrivalObserver? _observer;
+
+  /// True when the app was opened by a new-task alert, so splash can be short.
+  static bool launchedByAlert = false;
+
+  /// Android side: opens the alert over other apps when the app was closed.
+  static const _native = MethodChannel('dashflow/task_alert');
+
+  // The same new task can arrive twice (push, notification tap, native
+  // launch). Show its full-screen alert only once.
+  static String? _lastCallTaskId;
+  static DateTime? _lastCallAt;
+
+  /// A new task assigned to this person rings like a call and opens the
+  /// full-screen alert. Comments and other task updates use the small card.
+  static bool _isAssignment(
+    String? tone,
+    String? type,
+    String title,
+    String? taskId,
+  ) {
+    if (tone != 'task' || taskId == null || taskId.isEmpty) return false;
+    if ((type ?? '').toUpperCase() != 'TASK_ASSIGNED') return false;
+    // The backend sends comments with the same type and this title.
+    return title != 'Task update';
+  }
+
+  /// Starts continuous native ringing + vibration on Android while the alert is open.
+  static Future<void> startRinging() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _native.invokeMethod('startRinging');
+    } catch (_) {}
+  }
+
+  /// Stops the new-task ringing (sound, vibration, and the notification).
+  static Future<void> stopRinging() async {
+    try {
+      await taskAlarmPlugin.cancel(id: _Tone.task.notificationId);
+      await taskAlarmPlugin.cancel(id: _taskAssignAlarmNotificationId);
+    } catch (_) {}
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _native.invokeMethod('stopRinging');
+    } catch (_) {}
+  }
 
   static bool isArrival(RemoteMessage message) {
     final kind = message.data['kind'];
@@ -45,33 +109,49 @@ class ArrivalAlert {
     for (final tone in _Tone.values) {
       await android?.createNotificationChannel(tone.channel);
     }
+    await android?.createNotificationChannel(_taskAssignAlarmChannel);
   }
 
   static Future<void> onRemote(RemoteMessage message) async {
-    final title = _text(message.data['title'], message.notification?.title, 'New update');
+    final title = _text(
+      message.data['title'],
+      message.notification?.title,
+      'New update',
+    );
     final body = _text(message.data['body'], message.notification?.body, '');
     final tone = _Tone.from(message.data['tone']);
     final taskId = message.data['taskId'];
+    final call = _isAssignment(
+      message.data['tone'],
+      message.data['type'],
+      title,
+      taskId,
+    );
 
     final resumed =
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     // iOS already rings from the push itself while the app is closed.
     // Android needs us to post the notification, because the push is data-only
     // so this process can choose the sound and the vibration.
-    final iosAlreadyRang = Platform.isIOS && message.notification != null && !resumed;
+    final iosAlreadyRang =
+        Platform.isIOS && message.notification != null && !resumed;
     if (!iosAlreadyRang) {
-      await _ring(tone, title, body, taskId);
+      await _ring(tone, title, body, taskId, call: call);
     }
-    await _remember(tone, title, body, taskId);
+    await _remember(tone, title, body, taskId, call: call);
     await flush();
   }
 
   /// Shows a card that was received while the app was closed or still on splash.
   static Future<void> flush() async {
-    if (!TaskAlarm.navigationReady || navigatorKey.currentState == null || _visible) {
+    if (!TaskAlarm.navigationReady ||
+        navigatorKey.currentState == null ||
+        _visible) {
       return;
     }
     final prefs = await SharedPreferences.getInstance();
+    // The push may have been saved by the background isolate; read it fresh.
+    await prefs.reload();
     final raw = prefs.getString(_pendingKey);
     if (raw == null || raw.isEmpty) return;
     Map<String, dynamic> data;
@@ -83,11 +163,15 @@ class ArrivalAlert {
       return;
     }
     await prefs.remove(_pendingKey);
+    // A new task seen much later is no longer "incoming": show the small card.
+    final at = data['at'] is int ? data['at'] as int : 0;
+    final fresh = DateTime.now().millisecondsSinceEpoch - at < 10 * 60 * 1000;
     _showCard(
       tone: _Tone.from(data['tone']?.toString()),
       title: data['title']?.toString() ?? 'New update',
       body: data['body']?.toString() ?? '',
       taskId: data['taskId']?.toString(),
+      call: data['call'] == true && fresh,
     );
   }
 
@@ -97,11 +181,56 @@ class ArrivalAlert {
     final title = payload['title']?.toString() ?? 'New update';
     final body = payload['body']?.toString() ?? '';
     final taskId = payload['taskId']?.toString();
+    final call =
+        payload['call'] == true ||
+        payload['call'] == 'true' ||
+        _isAssignment(
+          payload['tone']?.toString(),
+          payload['type']?.toString(),
+          title,
+          taskId,
+        );
     if (!TaskAlarm.navigationReady || navigatorKey.currentState == null) {
-      _remember(tone, title, body, taskId);
+      if (call) launchedByAlert = true;
+      _remember(tone, title, body, taskId, call: call);
       return;
     }
-    _showCard(tone: tone, title: title, body: body, taskId: taskId);
+    // Shown now, so the saved copy must not pop up a second time later.
+    SharedPreferences.getInstance().then((prefs) => prefs.remove(_pendingKey));
+    _showCard(tone: tone, title: title, body: body, taskId: taskId, call: call);
+  }
+
+  /// Android: listen for the native "open over other apps" launch, and pick
+  /// up the one that started the app.
+  static Future<void> listenNative() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    _native.setMethodCallHandler((call) async {
+      if (call.method == 'alert' && call.arguments is Map) {
+        presentFromPayload(Map<String, dynamic>.from(call.arguments as Map));
+      }
+    });
+    try {
+      final launch = await _native.invokeMethod<Map>('takeLaunchAlert');
+      if (launch != null) {
+        presentFromPayload(Map<String, dynamic>.from(launch));
+      }
+    } catch (_) {}
+  }
+
+  /// True when Android lets the alert open over other apps.
+  static Future<bool> canDrawOverlays() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    try {
+      return await _native.invokeMethod<bool>('canDrawOverlays') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> openOverlaySettings() async {
+    try {
+      await _native.invokeMethod('openOverlaySettings');
+    } catch (_) {}
   }
 
   /// Cold start from a notification tap, before the first frame.
@@ -122,30 +251,41 @@ class ArrivalAlert {
     _Tone tone,
     String title,
     String body,
-    String? taskId,
-  ) async {
+    String? taskId, {
+    bool call = false,
+  }) async {
     await ensureChannels();
     HapticFeedback.heavyImpact();
     await taskAlarmPlugin.show(
-      id: tone.notificationId,
+      id: call ? _taskAssignAlarmNotificationId : tone.notificationId,
       title: title,
       body: body,
       notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
-          tone.channel.id,
-          tone.channel.name,
-          channelDescription: tone.channel.description,
+          call ? _taskAssignAlarmChannel.id : tone.channel.id,
+          call ? _taskAssignAlarmChannel.name : tone.channel.name,
+          channelDescription: call
+              ? _taskAssignAlarmChannel.description
+              : tone.channel.description,
           importance: Importance.max,
           priority: Priority.max,
-          category: tone.category,
+          category: call ? AndroidNotificationCategory.call : tone.category,
           fullScreenIntent: true,
+          // A new task rings & vibrates continuously until answered or dismissed.
+          additionalFlags: call ? Int32List.fromList([_flagInsistent]) : null,
+          ongoing: call,
+          autoCancel: !call,
+          audioAttributesUsage: call
+              ? AudioAttributesUsage.alarm
+              : AudioAttributesUsage.notification,
           visibility: NotificationVisibility.public,
           playSound: true,
           sound: tone.androidSound,
           enableVibration: true,
-          vibrationPattern: tone.vibration,
+          vibrationPattern: call
+              ? Int64List.fromList([0, 800, 400, 800, 400, 800])
+              : tone.vibration,
           icon: '@mipmap/launcher_icon',
-          autoCancel: true,
           ticker: title,
           styleInformation: BigTextStyleInformation(body),
         ),
@@ -163,6 +303,7 @@ class ArrivalAlert {
         'title': title,
         'body': body,
         'taskId': ?taskId,
+        if (call) 'call': true,
       }),
     );
   }
@@ -171,8 +312,9 @@ class ArrivalAlert {
     _Tone tone,
     String title,
     String body,
-    String? taskId,
-  ) async {
+    String? taskId, {
+    bool call = false,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
       _pendingKey,
@@ -181,6 +323,8 @@ class ArrivalAlert {
         'title': title,
         'body': body,
         'taskId': taskId,
+        'call': call,
+        'at': DateTime.now().millisecondsSinceEpoch,
       }),
     );
   }
@@ -190,11 +334,49 @@ class ArrivalAlert {
     required String title,
     required String body,
     String? taskId,
+    bool call = false,
   }) {
     final nav = navigatorKey.currentState;
     if (nav == null || _visible) return;
+    if (call && taskId != null) {
+      final seen =
+          _lastCallTaskId == taskId &&
+          _lastCallAt != null &&
+          DateTime.now().difference(_lastCallAt!) < const Duration(minutes: 2);
+      if (seen) return;
+      _lastCallTaskId = taskId;
+      _lastCallAt = DateTime.now();
+    }
     _visible = true;
     HapticFeedback.mediumImpact();
+    if (call && taskId != null) {
+      startRinging();
+      nav
+          .push(
+            PageRouteBuilder(
+              fullscreenDialog: true,
+              transitionDuration: const Duration(milliseconds: 260),
+              pageBuilder: (_, _, _) => NewTaskAlertScreen(
+                taskId: taskId,
+                title: title,
+                body: body,
+                onAnswered: stopRinging,
+              ),
+              transitionsBuilder: (_, animation, _, child) => FadeTransition(
+                opacity: CurvedAnimation(
+                  parent: animation,
+                  curve: Curves.easeOut,
+                ),
+                child: child,
+              ),
+            ),
+          )
+          .whenComplete(() {
+            _visible = false;
+            stopRinging();
+          });
+      return;
+    }
     nav
         .push(
           PageRouteBuilder(
@@ -209,10 +391,16 @@ class ArrivalAlert {
               taskId: taskId,
             ),
             transitionsBuilder: (_, animation, _, child) {
-              final slide = Tween<Offset>(
-                begin: const Offset(0, 0.08),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic));
+              final slide =
+                  Tween<Offset>(
+                    begin: const Offset(0, 0.08),
+                    end: Offset.zero,
+                  ).animate(
+                    CurvedAnimation(
+                      parent: animation,
+                      curve: Curves.easeOutCubic,
+                    ),
+                  );
               return FadeTransition(
                 opacity: animation,
                 child: SlideTransition(position: slide, child: child),
@@ -231,7 +419,9 @@ class ArrivalAlert {
       return;
     }
     if (tone == 'task') {
-      nav.push(MaterialPageRoute(builder: (_) => TaskPage(focusTaskId: taskId)));
+      nav.push(
+        MaterialPageRoute(builder: (_) => TaskPage(focusTaskId: taskId)),
+      );
       return;
     }
     nav.push(MaterialPageRoute(builder: (_) => const NotificationsPage()));
@@ -465,6 +655,8 @@ class _ArrivalCard extends StatelessWidget {
                             const SizedBox(height: 2),
                             Text(
                               title,
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                 color: AppColors.foreground,
                                 fontSize: 18,
@@ -481,6 +673,8 @@ class _ArrivalCard extends StatelessWidget {
                     const SizedBox(height: 14),
                     Text(
                       body,
+                      maxLines: 8,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: AppColors.mutedForeground,
                         fontSize: 14.5,
