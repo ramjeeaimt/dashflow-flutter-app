@@ -45,6 +45,14 @@ class AppColors {
     stops: [0, 0.7, 1],
   );
 
+  /// Light in the middle, behind the logo, and dark towards the edges.
+  static const RadialGradient splashGradient = RadialGradient(
+    center: Alignment(0, -0.1),
+    radius: 1.15,
+    colors: [primaryLight, primary, primaryDark],
+    stops: [0, 0.35, 1],
+  );
+
   /// Only from left to right, so the app bar and what is below it join up.
   static const LinearGradient headerGradient = LinearGradient(
     colors: [primaryDark, primary, primaryLight],

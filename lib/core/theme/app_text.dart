@@ -76,6 +76,16 @@ class AppText {
     letterSpacing: -0.6,
     color: AppColors.foreground,
   );
+
+  /// The name of the app while it starts.
+  static const display = TextStyle(
+    fontFamily: font,
+    fontSize: 34,
+    height: 1.2,
+    fontWeight: FontWeight.w700,
+    letterSpacing: -0.8,
+    color: AppColors.foreground,
+  );
 }
 
 extension AppTextColor on TextStyle {

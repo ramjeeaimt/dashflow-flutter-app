@@ -69,6 +69,10 @@ class AppSize {
   static const double tabCircleSmall = 38;
   static const double tabPill = 120;
   static const double hero = 88;
+
+  /// The logo while the app starts: as large as in the native launch screen.
+  static const double splashLogo = 96;
+  static const double splashLogoLarge = 124;
   static const double iconLarge = 22;
   static const double icon = 20;
   static const double iconSmall = 17;

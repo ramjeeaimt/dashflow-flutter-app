@@ -72,12 +72,14 @@ dev_dependencies:
   flutter_native_splash: ^2.4.3
   json_serializable: ^6.11.2
 
+# The same colour and logo size as the first frame of SplashScreen, so one runs
+# into the other. Android 12 cuts away what is outside the middle two thirds.
 flutter_native_splash:
-  color: "#ffffff"
-  image: assets/images/logo.png
+  color: "#11304A"
+  image: assets/images/splash_logo.png
   android_12:
-    image: assets/images/logo.png
-    color: "#ffffff"
+    image: assets/splash/android12.png
+    color: "#11304A"
 
 flutter_icons:
   android: "launcher_icon"
