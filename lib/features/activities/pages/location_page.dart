@@ -1,14 +1,18 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'dart:convert';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:http/http.dart' as http;
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:intl/intl.dart';
 import 'package:dashflow/core/api/api_provider.dart';
+import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/shared/ui/app_ui.dart';
 
-const kGoogleApiKey = "AIzaSyClF12i0eHy7Nrig6EYu8Z4U5DA2zC09OI";
-
+/// Confirms check-in or check-out at the phone's real position. There is
+/// deliberately no way to pick another place: attendance depends on where the
+/// person actually is.
 class LocationConfirmPage extends ConsumerStatefulWidget {
   final bool isCheckIn;
   final String? employeeId;
@@ -25,419 +29,483 @@ class LocationConfirmPage extends ConsumerStatefulWidget {
       _LocationConfirmPageState();
 }
 
-class _LocationConfirmPageState extends ConsumerState<LocationConfirmPage> {
+class _LocationConfirmPageState extends ConsumerState<LocationConfirmPage>
+    with WidgetsBindingObserver {
+  /// Metres up to which the position is shown as a good one.
+  static const _goodAccuracy = 50;
+
   GoogleMapController? mapController;
   LatLng? currentPosition;
   String address = "Fetching address...";
   double accuracy = 0.0;
-  final TextEditingController _searchController = TextEditingController();
-  bool isWorkFromHome = false;
+
+  bool _locating = false;
+  String? _locationError;
+  Future<bool> Function()? _openSettings;
+  bool _openedSettings = false;
+
+  /// pending, approved or rejected; null when nothing was asked for today.
+  String? _wfhStatus;
+  bool _askingWfh = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _determinePosition();
+    if (widget.isCheckIn) _loadWfhStatus();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     mapController?.dispose();
-    _searchController.dispose();
     super.dispose();
   }
 
-  Future<void> _determinePosition() async {
-    bool serviceEnabled;
-    LocationPermission permission;
-
-    serviceEnabled = await Geolocator.isLocationServiceEnabled();
-    if (!serviceEnabled) {
-      await Geolocator.openLocationSettings();
-      return;
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Back from the settings screen this page opened.
+    if (state == AppLifecycleState.resumed && _openedSettings) {
+      _openedSettings = false;
+      _determinePosition();
     }
-
-    permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-      if (permission == LocationPermission.denied) return;
-    }
-
-    if (permission == LocationPermission.deniedForever) {
-      return;
-    }
-
-    Position position = await Geolocator.getCurrentPosition(
-      locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
-    );
-
-    if (!mounted) return;
-
-    setState(() {
-      currentPosition = LatLng(position.latitude, position.longitude);
-      accuracy = position.accuracy;
-    });
-
-    await _getAddressFromLatLng(position);
   }
 
-  Future<void> _getAddressFromLatLng(Position position) async {
+  Future<void> _determinePosition() async {
+    if (_locating) return;
+    setState(() {
+      _locating = true;
+      _locationError = null;
+      _openSettings = null;
+    });
     try {
-      List<Placemark> placemarks = await placemarkFromCoordinates(
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        _failLocation(
+          'Location is turned off. Please turn it on to continue.',
+          openSettings: Geolocator.openLocationSettings,
+        );
+        return;
+      }
+
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied) {
+        _failLocation('Location permission is needed to mark attendance.');
+        return;
+      }
+      if (permission == LocationPermission.deniedForever) {
+        _failLocation(
+          'Location permission is blocked. Please allow it in the app settings.',
+          openSettings: Geolocator.openAppSettings,
+        );
+        return;
+      }
+
+      final position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 25),
+        ),
+      );
+      if (!mounted) return;
+      final target = LatLng(position.latitude, position.longitude);
+      setState(() {
+        currentPosition = target;
+        accuracy = position.accuracy;
+        address = "Fetching address...";
+      });
+      mapController?.animateCamera(CameraUpdate.newLatLngZoom(target, 16));
+      unawaited(_loadAddress(position));
+    } on TimeoutException {
+      _failLocation(
+        'Your location could not be found. Move near a window or go outside, then try again.',
+      );
+    } catch (e) {
+      debugPrint('Location failed: $e');
+      _failLocation('Your location could not be found. Please try again.');
+    } finally {
+      if (mounted) setState(() => _locating = false);
+    }
+  }
+
+  void _failLocation(String message, {Future<bool> Function()? openSettings}) {
+    if (!mounted) return;
+    setState(() {
+      // An old position must not be used for attendance after a failed refresh.
+      currentPosition = null;
+      _locationError = message;
+      _openSettings = openSettings;
+    });
+  }
+
+  Future<void> _loadAddress(Position position) async {
+    String result;
+    try {
+      final places = await placemarkFromCoordinates(
         position.latitude,
         position.longitude,
-      );
-      Placemark place = placemarks[0];
-      if (!mounted) return;
+      ).timeout(const Duration(seconds: 10));
+      final place = places.first;
+      result = [
+        place.street,
+        place.subLocality,
+        place.locality,
+        place.administrativeArea,
+        place.postalCode,
+      ].where((part) => part != null && part.trim().isNotEmpty).join(', ');
+    } catch (_) {
+      result = '';
+    }
+    if (!mounted) return;
+    setState(() {
+      address = result.isEmpty
+          ? '${position.latitude.toStringAsFixed(5)}, ${position.longitude.toStringAsFixed(5)}'
+          : result;
+    });
+  }
+
+  String get _today => DateFormat('yyyy-MM-dd').format(DateTime.now());
+
+  Future<void> _loadWfhStatus() async {
+    final userId = widget.employeeId;
+    if (userId == null) return;
+    try {
+      final requests = await ApiService.getWorkFromHomeRequests(userId);
+      final today = _today;
+      final statuses = requests
+          .whereType<Map>()
+          .where((r) {
+            final start = '${r['startDate']}'.split('T').first;
+            final end = '${r['endDate']}'.split('T').first;
+            return start.compareTo(today) <= 0 && end.compareTo(today) >= 0;
+          })
+          .map((r) => '${r['status']}'.toLowerCase())
+          .toList();
+      if (!mounted || statuses.isEmpty) return;
       setState(() {
-        address =
-            "${place.street}, ${place.subLocality}, ${place.locality}, ${place.administrativeArea}, ${place.postalCode}";
+        _wfhStatus = statuses.contains('approved')
+            ? 'approved'
+            : statuses.contains('pending')
+            ? 'pending'
+            : statuses.first;
       });
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        address = "Address not found";
-      });
+      debugPrint('Work from home status unavailable: $e');
     }
   }
 
-  void _refreshLocation() {
-    _determinePosition();
+  Future<void> _askWorkFromHome() async {
+    final userId = widget.employeeId;
+    if (userId == null) return;
+    final reason = await showDialog<String>(
+      context: context,
+      builder: (_) => const _WfhReasonDialog(),
+    );
+    if (reason == null || !mounted) return;
+    setState(() => _askingWfh = true);
+    try {
+      await ApiService.requestWorkFromHome(
+        employeeId: userId,
+        startDate: _today,
+        endDate: _today,
+        reason: reason,
+      );
+      if (!mounted) return;
+      setState(() => _wfhStatus = 'pending');
+      showMessage(
+        context,
+        'Request sent. You can check in from home once HR approves it.',
+      );
+    } catch (e) {
+      if (mounted) _showErrorDialog('Request not sent', e.toString());
+    } finally {
+      if (mounted) setState(() => _askingWfh = false);
+    }
   }
 
   Future<void> _confirmLocation() async {
-    debugPrint(
-      "DEBUG: Confirm clicked. isCheckIn: ${widget.isCheckIn}, EmployeeID: ${widget.employeeId}, AttendanceID: ${widget.attendanceId}",
-    );
-
-    if (currentPosition == null) {
-      debugPrint("DEBUG: currentPosition is null");
-      return;
-    }
+    final position = currentPosition;
+    if (position == null) return;
+    final notifier = ref.read(locationActionProvider.notifier);
 
     if (widget.isCheckIn) {
       if (widget.employeeId == null) {
-        debugPrint("DEBUG: EmployeeID is null");
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Error: Employee ID not found")),
-        );
+        _showErrorDialog('Check-in failed', 'Your profile is not loaded yet.');
         return;
       }
-      debugPrint("DEBUG: Calling checkIn...");
-      await ref
-          .read(locationActionProvider.notifier)
-          .checkIn(
-            widget.employeeId!,
-            currentPosition!.latitude,
-            currentPosition!.longitude,
-            address,
-            "",
-            isWorkFromHome: isWorkFromHome,
-          );
-      debugPrint("DEBUG: checkIn called");
+      await notifier.checkIn(
+        widget.employeeId!,
+        position.latitude,
+        position.longitude,
+        address,
+        "",
+      );
     } else {
       if (widget.attendanceId == null) {
-        debugPrint("DEBUG: AttendanceID is null");
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Error: Attendance ID not found")),
+        _showErrorDialog(
+          'Check-out failed',
+          "Today's check-in was not found. Please go back and refresh.",
         );
         return;
       }
-      debugPrint("DEBUG: Calling checkOut...");
-      await ref
-          .read(locationActionProvider.notifier)
-          .checkOut(
-            widget.attendanceId!,
-            currentPosition!.latitude,
-            currentPosition!.longitude,
-            "",
-          );
-      debugPrint("DEBUG: checkOut called");
+      await notifier.checkOut(
+        widget.attendanceId!,
+        position.latitude,
+        position.longitude,
+        "",
+      );
     }
   }
 
-  Future<void> _handleSearch() async {
-    final TextEditingController searchCtrl = TextEditingController();
-    final result = await showDialog<Map<String, dynamic>>(
-      context: context,
-      builder: (ctx) => _PlacesSearchDialog(
-        apiKey: kGoogleApiKey,
-        searchController: searchCtrl,
-      ),
-    );
-
-    if (result != null && mounted) {
-      final lat = (result['lat'] as num).toDouble();
-      final lng = (result['lng'] as num).toDouble();
-      setState(() {
-        currentPosition = LatLng(lat, lng);
-        address = result['address'] as String? ?? 'No address found';
-      });
-      mapController?.animateCamera(
-        CameraUpdate.newCameraPosition(
-          CameraPosition(target: LatLng(lat, lng), zoom: 16),
-        ),
-      );
+  void _onActionState(ApiState? previous, ApiState next) {
+    if (next.status == ApiStatus.success) {
+      showMessage(context, next.message ?? 'Saved.');
+      Navigator.pop(context, true);
+    } else if (next.status == ApiStatus.error) {
+      final message = next.message ?? "Something went wrong.";
+      final lower = message.toLowerCase();
+      if (lower.contains("already checked in") ||
+          lower.contains("already checked out")) {
+        showMessage(context, message);
+        Navigator.pop(context, true);
+      } else {
+        _showErrorDialog(
+          widget.isCheckIn ? 'Check-in failed' : 'Check-out failed',
+          message,
+        );
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    ref.listen<ApiState>(locationActionProvider, (previous, next) {
-      if (next.status == ApiStatus.success) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Row(
+    ref.listen<ApiState>(locationActionProvider, _onActionState);
+    final isSaving =
+        ref.watch(locationActionProvider).status == ApiStatus.loading;
+
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.isCheckIn ? 'Check in' : 'Check out')),
+      body: Column(
+        children: [
+          Expanded(child: _buildMapArea(isSaving)),
+          _buildPanel(isSaving),
+        ],
+      ),
+    );
+  }
+
+  /// The map with its own button, and the round top of the panel laid over it.
+  Widget _buildMapArea(bool isSaving) => Stack(
+    fit: StackFit.expand,
+    children: [
+      _buildMap(),
+      if (currentPosition != null)
+        Positioned(
+          right: AppSpace.l,
+          bottom: AppSpace.xxl + AppSpace.l,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: AppRadius.m,
+              boxShadow: AppShadow.card,
+            ),
+            child: AppIconButton(
+              Icons.my_location_rounded,
+              tooltip: 'Find my location again',
+              onPressed: isSaving || _locating ? null : _determinePosition,
+            ),
+          ),
+        ),
+      const Positioned(
+        left: 0,
+        right: 0,
+        bottom: 0,
+        height: AppSpace.xxl,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: AppColors.card,
+            borderRadius: AppRadius.sheet,
+            boxShadow: AppShadow.raised,
+          ),
+        ),
+      ),
+    ],
+  );
+
+  Widget _buildMap() {
+    final error = _locationError;
+    if (error != null) {
+      return Center(
+        child: SingleChildScrollView(
+          child: EmptyState(
+            icon: Icons.location_off_outlined,
+            title: error,
+            actionLabel: 'Open settings',
+            onAction: _openSettings == null
+                ? null
+                : () {
+                    _openedSettings = true;
+                    _openSettings?.call();
+                  },
+          ),
+        ),
+      );
+    }
+    final position = currentPosition;
+    if (position == null) {
+      return const Center(child: AppLoader(text: 'Finding your location...'));
+    }
+    return GoogleMap(
+      initialCameraPosition: CameraPosition(target: position, zoom: 16),
+      padding: const EdgeInsets.only(bottom: AppSpace.xxl),
+      myLocationEnabled: true,
+      // The page has its own button, and two fingers zoom the map.
+      myLocationButtonEnabled: false,
+      zoomControlsEnabled: false,
+      mapToolbarEnabled: false,
+      circles: {
+        Circle(
+          circleId: const CircleId('accuracy'),
+          center: position,
+          radius: accuracy,
+          strokeWidth: 1,
+          strokeColor: AppColors.primaryLight,
+          fillColor: AppColors.soft(AppColors.primaryLight),
+        ),
+      },
+      onMapCreated: (controller) => mapController = controller,
+    );
+  }
+
+  Widget _buildPanel(bool isSaving) {
+    final ready = currentPosition != null;
+    return ColoredBox(
+      color: AppColors.card,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.only(
+            left: AppSpace.l,
+            right: AppSpace.l,
+            bottom: AppSpace.l,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (ready) ...[_buildPlace(), Gap.l],
+              if (widget.isCheckIn) ...[_buildWfhRow(), Gap.l],
+              if (ready)
+                AppButton(
+                  widget.isCheckIn ? 'Check in here' : 'Check out here',
+                  busy: isSaving,
+                  onPressed: _locating ? null : _confirmLocation,
+                )
+              else
+                AppButton(
+                  'Find my location again',
+                  icon: Icons.my_location_rounded,
+                  busy: _locating,
+                  onPressed: _determinePosition,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPlace() => Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      const IconTile(Icons.place_rounded, round: true),
+      Gap.m,
+      Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
               children: [
-                const Icon(Icons.check_circle, color: Colors.white),
-                const SizedBox(width: 10),
-                Text(
-                  next.message ?? "Success",
-                  style: const TextStyle(fontWeight: FontWeight.bold),
+                const Expanded(
+                  child: Text('You are here', style: AppText.caption),
+                ),
+                Pill(
+                  'Accurate to ${accuracy.toStringAsFixed(0)} m',
+                  accuracy <= _goodAccuracy
+                      ? AppColors.success
+                      : AppColors.warning,
                 ),
               ],
             ),
-            backgroundColor: Colors.green.shade600,
-            behavior: SnackBarBehavior.floating,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(10),
+            Gap.xs,
+            Text(
+              address,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: AppText.strong,
             ),
-          ),
-        );
-        Navigator.pop(context, true);
-      } else if (next.status == ApiStatus.error) {
-        String msg = next.message ?? "An error occurred";
-        if (msg.toLowerCase().contains("already checked in")) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: const Row(
-                children: [
-                  Icon(Icons.info_outline, color: Colors.white),
-                  SizedBox(width: 10),
-                  Text(
-                    "You are already checked in for today.",
-                    style: TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                ],
-              ),
-              backgroundColor: Colors.blue.shade600,
-              behavior: SnackBarBehavior.floating,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
-              ),
-            ),
-          );
-          Navigator.pop(context, true);
-        } else if (msg.toLowerCase().contains("socketexception") ||
-            msg.toLowerCase().contains("failed host lookup") ||
-            msg.toLowerCase().contains("network error")) {
-          _showErrorDialog(
-            context,
-            "No internet connection. Please check your network and try again.",
-          );
-        } else {
-          _showErrorDialog(context, msg);
-        }
-      }
-    });
-
-    final apiState = ref.watch(locationActionProvider);
-    final isLoading = apiState.status == ApiStatus.loading;
-
-    return Scaffold(
-      body: Stack(
-        children: [
-          currentPosition == null
-              ? const Center(child: CircularProgressIndicator())
-              : GoogleMap(
-                  initialCameraPosition: CameraPosition(
-                    target: currentPosition!,
-                    zoom: 15,
-                  ),
-                  zoomGesturesEnabled: true,
-                  myLocationEnabled: true,
-                  myLocationButtonEnabled: true,
-                  onMapCreated: (controller) => mapController = controller,
-                ),
-
-          SafeArea(
-            child: Container(
-              margin: const EdgeInsets.all(12),
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(30),
-                boxShadow: [BoxShadow(color: Colors.black26, blurRadius: 5)],
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.search, color: Colors.grey),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: GestureDetector(
-                      onTap: _handleSearch,
-                      child: AbsorbPointer(
-                        child: TextField(
-                          controller: _searchController,
-                          decoration: const InputDecoration(
-                            hintText: "Search location",
-                            border: InputBorder.none,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          Align(
-            alignment: Alignment.bottomCenter,
-            child: Container(
-              margin: const EdgeInsets.all(16),
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(16),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black26,
-                    blurRadius: 8,
-                    offset: const Offset(0, 4),
-                  ),
-                ],
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    "Confirm Address",
-                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    "Accurate to ${accuracy.toStringAsFixed(1)} m",
-                    style: const TextStyle(color: Colors.grey),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(address, style: const TextStyle(fontSize: 14)),
-                  if (widget.isCheckIn) ...[
-                    const SizedBox(height: 12),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Row(
-                          children: [
-                            Icon(Icons.home_work_rounded, color: Color(0xFF2C5282), size: 20),
-                            SizedBox(width: 8),
-                            Text(
-                              "Work From Home",
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                color: Color(0xFF1E293B),
-                                fontSize: 14,
-                              ),
-                            ),
-                          ],
-                        ),
-                        Switch(
-                          value: isWorkFromHome,
-                          activeTrackColor: const Color(0xFF2C5282).withValues(alpha: 0.5),
-                          activeThumbColor: const Color(0xFF2C5282),
-                          onChanged: (val) {
-                            setState(() {
-                              isWorkFromHome = val;
-                            });
-                          },
-                        ),
-                      ],
-                    ),
-                  ],
-                  const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      ElevatedButton(
-                        onPressed: isLoading ? null : _refreshLocation,
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Theme.of(context).primaryColor,
-                        ),
-                        child: const Text("Refresh"),
-                      ),
-                      ElevatedButton(
-                        onPressed: isLoading ? null : _confirmLocation,
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Theme.of(context).primaryColor,
-                        ),
-                        child: isLoading
-                            ? const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : const Text("Confirm"),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showErrorDialog(BuildContext context, String rawMessage) {
-    String displayMessage = rawMessage;
-    String cleanStr = rawMessage
-        .replaceAll("Exception: Check-in failed: ", "")
-        .replaceAll("Exception: Check-out failed: ", "")
-        .replaceAll("Exception: ", "");
-
-    try {
-      if (cleanStr.trim().startsWith("{")) {
-        final Map<String, dynamic> errorJson = jsonDecode(cleanStr);
-        if (errorJson.containsKey('message')) {
-          displayMessage = errorJson['message'];
-        }
-      } else {
-        displayMessage = cleanStr;
-      }
-    } catch (_) {
-      displayMessage = cleanStr;
-    }
-
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Row(
-          children: [
-            Icon(
-              Icons.location_off,
-              color: Theme.of(context).primaryColor,
-              size: 28,
-            ),
-            const SizedBox(width: 10),
-            const Text("Location Alert"),
           ],
         ),
-        content: Text(displayMessage, style: const TextStyle(fontSize: 16)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text(
-              "OK",
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
-                color: Theme.of(context).primaryColor,
-              ),
+      ),
+    ],
+  );
+
+  Widget _buildWfhRow() {
+    final (String text, Color color) = switch (_wfhStatus) {
+      'approved' => (
+        'Work from home is approved for today.',
+        AppColors.success,
+      ),
+      'pending' => (
+        'Your work from home request is waiting for approval.',
+        AppColors.warning,
+      ),
+      'rejected' => (
+        'Your work from home request was not approved.',
+        AppColors.error,
+      ),
+      _ => ('Working from home today?', AppColors.mutedForeground),
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: AppSpace.m,
+        vertical: AppSpace.s,
+      ),
+      constraints: const BoxConstraints(minHeight: AppSize.control),
+      decoration: BoxDecoration(
+        color: _wfhStatus == null ? AppColors.mutedSoft : AppColors.soft(color),
+        borderRadius: AppRadius.m,
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.home_work_rounded, color: color, size: AppSize.icon),
+          Gap.s,
+          Expanded(child: Text(text, style: AppText.label.tint(color))),
+          if (_wfhStatus == null)
+            AppButton(
+              'Ask approval',
+              kind: AppButtonKind.soft,
+              small: true,
+              busy: _askingWfh,
+              onPressed: _askWorkFromHome,
             ),
+        ],
+      ),
+    );
+  }
+
+  void _showErrorDialog(String title, String message) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          AppButton(
+            'OK',
+            small: true,
+            onPressed: () => Navigator.of(ctx).pop(),
           ),
         ],
       ),
@@ -445,125 +513,48 @@ class _LocationConfirmPageState extends ConsumerState<LocationConfirmPage> {
   }
 }
 
-class _PlacesSearchDialog extends StatefulWidget {
-  final String apiKey;
-  final TextEditingController searchController;
-
-  const _PlacesSearchDialog({
-    required this.apiKey,
-    required this.searchController,
-  });
+class _WfhReasonDialog extends StatefulWidget {
+  const _WfhReasonDialog();
 
   @override
-  State<_PlacesSearchDialog> createState() => _PlacesSearchDialogState();
+  State<_WfhReasonDialog> createState() => _WfhReasonDialogState();
 }
 
-class _PlacesSearchDialogState extends State<_PlacesSearchDialog> {
-  List<dynamic> _predictions = [];
-  bool _isLoading = false;
+class _WfhReasonDialogState extends State<_WfhReasonDialog> {
+  final _controller = TextEditingController();
 
-  Future<void> _fetchPredictions(String input) async {
-    if (input.isEmpty) {
-      setState(() => _predictions = []);
-      return;
-    }
-    setState(() => _isLoading = true);
-    try {
-      final url = Uri.parse(
-        'https://maps.googleapis.com/maps/api/place/autocomplete/json'
-        '?input=${Uri.encodeComponent(input)}'
-        '&key=${widget.apiKey}'
-        '&language=en'
-        '&components=country:in',
-      );
-      final response = await http.get(url);
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        setState(() {
-          _predictions = data['predictions'] ?? [];
-        });
-      }
-    } catch (_) {
-    } finally {
-      setState(() => _isLoading = false);
-    }
-  }
-
-  Future<Map<String, dynamic>?> _getPlaceDetails(String placeId) async {
-    final url = Uri.parse(
-      'https://maps.googleapis.com/maps/api/place/details/json'
-      '?place_id=$placeId'
-      '&key=${widget.apiKey}'
-      '&fields=geometry,formatted_address',
-    );
-    final response = await http.get(url);
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      final result = data['result'];
-      if (result != null) {
-        return {
-          'lat': result['geometry']['location']['lat'],
-          'lng': result['geometry']['location']['lng'],
-          'address': result['formatted_address'],
-        };
-      }
-    }
-    return null;
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final reason = _controller.text.trim();
     return AlertDialog(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      title: const Text('Search Location'),
-      content: SizedBox(
-        width: double.maxFinite,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: widget.searchController,
-              autofocus: true,
-              decoration: const InputDecoration(
-                hintText: 'Type a location...',
-                prefixIcon: Icon(Icons.search),
-              ),
-              onChanged: _fetchPredictions,
-            ),
-            const SizedBox(height: 8),
-            if (_isLoading) const LinearProgressIndicator(),
-            if (_predictions.isNotEmpty)
-              Flexible(
-                child: ListView.builder(
-                  shrinkWrap: true,
-                  itemCount: _predictions.length,
-                  itemBuilder: (ctx, i) {
-                    final p = _predictions[i];
-                    return ListTile(
-                      leading: const Icon(Icons.location_on_outlined),
-                      title: Text(
-                        p['description'] ?? '',
-                        style: const TextStyle(fontSize: 13),
-                      ),
-                      onTap: () async {
-                        final details = await _getPlaceDetails(
-                          p['place_id'] ?? '',
-                        );
-                        if (context.mounted) {
-                          Navigator.of(context).pop(details);
-                        }
-                      },
-                    );
-                  },
-                ),
-              ),
-          ],
-        ),
+      title: const Text('Work from home today'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        maxLines: 3,
+        maxLength: 300,
+        onChanged: (_) => setState(() {}),
+        decoration: const InputDecoration(hintText: 'Reason'),
       ),
       actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
+        AppButton(
+          'Cancel',
+          kind: AppButtonKind.outline,
+          small: true,
+          onPressed: () => Navigator.pop(context),
+        ),
+        AppButton(
+          'Send request',
+          small: true,
+          onPressed: reason.isEmpty
+              ? null
+              : () => Navigator.pop(context, reason),
         ),
       ],
     );

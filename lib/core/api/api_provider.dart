@@ -36,9 +36,8 @@ class LocationActionNotifier extends Notifier<ApiState> {
     double latitude,
     double longitude,
     String location,
-    String notes, {
-    bool isWorkFromHome = false,
-  }) async {
+    String notes,
+  ) async {
     state = state.copyWith(status: ApiStatus.loading);
     try {
       final result = await ApiService.checkIn(
@@ -47,7 +46,6 @@ class LocationActionNotifier extends Notifier<ApiState> {
         longitude,
         location,
         notes,
-        isWorkFromHome: isWorkFromHome,
       );
       state = state.copyWith(
         status: ApiStatus.success,

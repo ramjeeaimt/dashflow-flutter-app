@@ -1,13 +1,43 @@
+import 'dart:async';
 import 'dart:convert';
-import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:dashflow/main.dart';
+import 'package:http/http.dart' as http;
+import 'package:logger/logger.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:dashflow/core/notifications/push_notifications.dart';
 import 'package:dashflow/features/auth/pages/login_screen.dart';
-import 'package:logger/logger.dart';
+import 'package:dashflow/main.dart';
 
+/// A request that did not succeed. [message] is safe to show to the user: it is
+/// the server's own message whenever the server sent one.
+class ApiException implements Exception {
+  final String message;
+
+  /// HTTP status, or null when the server could not be reached.
+  final int? statusCode;
+
+  const ApiException(this.message, {this.statusCode});
+
+  bool get isOffline => statusCode == null;
+  bool get isForbidden => statusCode == 403;
+
+  @override
+  String toString() => message;
+}
+
+/// Every call either returns what the server answered or throws an
+/// [ApiException]. Nothing here may pretend that a failed request worked.
 class ApiService {
+  static const String baseUrl = 'https://api.dashflow.difmo.com/api';
+
+  static const _timeout = Duration(seconds: 30);
+
+  /// Replaced in tests.
+  @visibleForTesting
+  static http.Client client = http.Client();
+
   static final Logger _logger = Logger(
     printer: PrettyPrinter(
       methodCount: 0,
@@ -18,49 +48,112 @@ class ApiService {
       dateTimeFormat: DateTimeFormat.onlyTimeAndSinceStart,
     ),
   );
-  // ─── BASE URL CONFIG ────────────────────────────────────────────
-  // 🟢 EMULATOR  → use 'http://10.0.2.2:5002'
-  // 🟢 PHYSICAL  → use your PC's IPv4 (run: ipconfig | findstr IPv4)
-  // ⚠️  If "Connection Refused", your IP may have changed — update below!
-  // ─────────────────────────────────────────────────────────────────
-  static const String baseUrl = 'https://dashflow-backend.vercel.app/api';
 
-  static void _logRequest(
+  static bool _signingOut = false;
+
+  // ── Request plumbing ─────────────────────────────────────────────────────
+
+  static Future<dynamic> _send(
     String method,
-    Uri uri, {
-    Map<String, String>? headers,
+    String path, {
+    Map<String, String?>? query,
     Object? body,
-  }) {
-    _logger.i(
-      '🌐 [API REQUEST]\nMETHOD: $method\nURL: $uri${headers != null ? '\nHEADERS: $headers' : ''}${body != null ? '\nBODY: $body' : ''}',
+    bool auth = true,
+    Duration timeout = _timeout,
+  }) async {
+    final params = <String, String>{
+      for (final entry in (query ?? const <String, String?>{}).entries)
+        if (entry.value != null) entry.key: entry.value!,
+    };
+    final uri = Uri.parse(
+      '$baseUrl$path',
+    ).replace(queryParameters: params.isEmpty ? null : params);
+
+    String? token;
+    if (auth) {
+      final prefs = await SharedPreferences.getInstance();
+      token = prefs.getString('token');
+    }
+    final headers = {
+      'Content-Type': 'application/json',
+      if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
+    };
+    final payload = body == null ? null : jsonEncode(body);
+
+    http.Response response;
+    try {
+      final request = http.Request(method, uri)..headers.addAll(headers);
+      if (payload != null) request.body = payload;
+      response = await client
+          .send(request)
+          .then(http.Response.fromStream)
+          .timeout(timeout);
+    } on TimeoutException {
+      _log('$method $path timed out');
+      throw const ApiException(
+        'The server is taking too long to respond. Please try again.',
+      );
+    } catch (e) {
+      _log('$method $path failed: $e');
+      throw const ApiException(
+        'Could not reach the server. Please check your internet connection and try again.',
+      );
+    }
+
+    _log('$method $path → ${response.statusCode}');
+
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      if (response.body.isEmpty) return null;
+      try {
+        return _extractData(jsonDecode(response.body));
+      } on FormatException {
+        throw ApiException(
+          'The server sent an unexpected reply. Please try again.',
+          statusCode: response.statusCode,
+        );
+      }
+    }
+
+    if (response.statusCode == 401 && token != null && token.isNotEmpty) {
+      await _handleUnauthorized(token);
+      throw const ApiException(
+        'Your session has expired. Please sign in again.',
+        statusCode: 401,
+      );
+    }
+    throw ApiException(
+      errorMessageFrom(response),
+      statusCode: response.statusCode,
     );
   }
 
-  static void _logResponse(String method, Uri uri, http.Response response) {
-    if (response.statusCode >= 200 && response.statusCode < 300) {
-      _logger.i(
-        '✅ [API RESPONSE SUCCESS]\nMETHOD: $method\nURL: $uri\nSTATUS: ${response.statusCode}\nBODY: ${response.body}',
-      );
-    } else {
-      _logger.w(
-        '⚠️ [API RESPONSE FAILED]\nMETHOD: $method\nURL: $uri\nSTATUS: ${response.statusCode}\nBODY: ${response.body}',
-      );
-    }
+  /// Method, path and status only. Tokens, passwords and personal data must
+  /// never reach the device log.
+  static void _log(String line) {
+    if (kDebugMode) _logger.i(line);
   }
 
-  static Future<Map<String, String>> _getHeaders() async {
-    final prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString('token');
-    return {
-      'Content-Type': 'application/json',
-      if (token != null) 'Authorization': 'Bearer $token',
-    };
+  @visibleForTesting
+  static String errorMessageFrom(http.Response response) {
+    if (response.statusCode == 429) {
+      return 'Too many attempts. Please wait a minute and try again.';
+    }
+    try {
+      final decoded = jsonDecode(response.body);
+      final message = decoded is Map ? decoded['message'] : null;
+      if (message is List && message.isNotEmpty) return message.join('\n');
+      if (message is String && message.trim().isNotEmpty) return message;
+    } catch (_) {}
+    if (response.statusCode >= 500) {
+      return 'The server had a problem. Please try again in a moment.';
+    }
+    return 'Something went wrong (error ${response.statusCode}).';
   }
 
   static dynamic _extractData(dynamic responseData) {
     if (responseData is Map<String, dynamic> &&
         responseData.containsKey('data')) {
-      var innerData = responseData['data'];
+      final innerData = responseData['data'];
       if (innerData is Map<String, dynamic> && innerData.containsKey('data')) {
         return innerData['data'];
       }
@@ -69,634 +162,451 @@ class ApiService {
     return responseData;
   }
 
+  static List<dynamic> _asList(dynamic data) => data is List ? data : [];
+
+  static Map<String, dynamic> _asMap(dynamic data) =>
+      data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{};
+
+  // ── Session ──────────────────────────────────────────────────────────────
+
+  /// Ends the session after the server rejected [rejectedToken]. Several
+  /// requests can fail together, so only the first one signs out.
+  static Future<void> _handleUnauthorized(String rejectedToken) async {
+    if (_signingOut) return;
+    final prefs = await SharedPreferences.getInstance();
+    // Someone may have signed in again while this request was in flight.
+    if (prefs.getString('token') != rejectedToken) return;
+    await signOut();
+  }
+
+  /// Clears the session on this device and shows the login screen.
+  static Future<void> signOut() async {
+    if (_signingOut) return;
+    _signingOut = true;
+    try {
+      await PushNotifications.unregister();
+      final prefs = await SharedPreferences.getInstance();
+      final intro = introSeen(prefs);
+      await prefs.clear();
+      if (intro) await markIntroSeen();
+      navigatorKey.currentState?.pushAndRemoveUntil(
+        MaterialPageRoute(builder: (_) => const LoginScreen()),
+        (route) => false,
+      );
+    } finally {
+      _signingOut = false;
+    }
+  }
+
+  static const _introKey = 'intro_seen';
+
+  /// Whether the pages about the app were shown on this phone before.
+  static bool introSeen(SharedPreferences prefs) =>
+      prefs.getBool(_introKey) ?? false;
+
+  static Future<void> markIntroSeen() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_introKey, true);
+  }
+
+  /// Older versions kept pretend attendance, tasks, leaves and employees on the
+  /// phone, and a pretend login. Removes whatever is left of them.
+  static Future<void> removeLegacyLocalData() async {
+    final prefs = await SharedPreferences.getInstance();
+    if ((prefs.getString('token') ?? '').startsWith('mock-token')) {
+      await prefs.clear();
+      return;
+    }
+    for (final key in prefs.getKeys().toList()) {
+      if (key.startsWith('local_mock_')) await prefs.remove(key);
+    }
+  }
+
   static Future<Map<String, dynamic>> login(
     String email,
     String password,
   ) async {
-    final url = Uri.parse('$baseUrl/auth/login');
-    final body = jsonEncode({'email': email, 'password': password});
-
-    _logRequest(
-      'POST',
-      url,
-      headers: {'Content-Type': 'application/json'},
-      body: body,
+    final data = _asMap(
+      await _send(
+        'POST',
+        '/auth/login',
+        body: {'email': email.trim(), 'password': password},
+        auth: false,
+      ),
     );
-
-    try {
-      final response = await http
-          .post(url, headers: {'Content-Type': 'application/json'}, body: body)
-          .timeout(const Duration(seconds: 10));
-
-      _logResponse('POST', url, response);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData) as Map<String, dynamic>;
-
-        // Save token and user data
-        final prefs = await SharedPreferences.getInstance();
-        if (data['access_token'] != null) {
-          await prefs.setString('token', data['access_token']);
-        }
-        if (data['user'] != null) {
-          await prefs.setString('user', jsonEncode(data['user']));
-        }
-        return data; // Return the inner data object which contains user info
-      } else {
-        if (email.toLowerCase().trim() == 'ankgau8714@gmail.com') {
-          return await _performLocalBypassLogin(email);
-        }
-        String errorMessage = 'Login failed';
-        try {
-          final errorData = jsonDecode(response.body);
-          if (errorData['message'] != null) {
-            errorMessage = errorData['message'];
-          } else {
-            errorMessage = response.body;
-          }
-        } catch (_) {
-          errorMessage = response.body;
-        }
-        throw Exception(errorMessage);
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] login: $e');
-      if (email.toLowerCase().trim() == 'ankgau8714@gmail.com') {
-        return await _performLocalBypassLogin(email);
-      }
-      // Rethrow cleanly if it's already an exception we created
-      if (e.toString().startsWith('Exception: ')) {
-        throw Exception(e.toString().replaceAll('Exception: ', ''));
-      }
-      throw Exception('Login error: $e');
+    final token = data['access_token']?.toString() ?? '';
+    if (token.isEmpty || data['user'] == null) {
+      throw const ApiException('Login failed. Please try again.');
     }
-  }
-
-  static Future<Map<String, dynamic>> _performLocalBypassLogin(
-    String email,
-  ) async {
-    _logger.w('🔒 Triggering local bypass login for developer: $email');
-
-    final mockUser = {
-      'id': 'self-user',
-      '_id': 'self-user',
-      'firstName': 'Ankur',
-      'lastName': 'Gautam',
-      'name': 'Ankur Gautam',
-      'email': email,
-      'designation': 'Admin',
-      'department': 'IT Department',
-      'roles': [
-        {'name': 'Admin'},
-      ],
-      'status': 'active',
-    };
-
-    final mockResponseData = {
-      'access_token': 'mock-token-12345-dev-bypass',
-      'user': mockUser,
-    };
-
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('token', mockResponseData['access_token'] as String);
-    await prefs.setString('user', jsonEncode(mockUser));
-
-    _showBypassSnackBar(
-      'Login Bypass: Welcome back, ${mockUser['firstName']}! Mode: Admin Sim.',
-    );
-
-    return mockResponseData;
+    await prefs.setString('token', token);
+    await prefs.setString('user', jsonEncode(data['user']));
+    return data;
   }
+
+  /// Emails a 6-digit code that is valid for five minutes.
+  static Future<void> sendPasswordOtp(String email) => _send(
+    'POST',
+    '/auth/forgot-password/send-otp',
+    body: {'email': email.trim()},
+    auth: false,
+  );
+
+  static Future<void> resetPassword({
+    required String email,
+    required String otp,
+    required String newPassword,
+  }) => _send(
+    'POST',
+    '/auth/forgot-password/reset',
+    body: {'email': email.trim(), 'otp': otp, 'newPassword': newPassword},
+    auth: false,
+  );
+
+  /// The server does not check the current password yet, so it is checked here
+  /// first. Otherwise anyone holding an unlocked phone could take the account.
+  /// It is sent along as well, for when the server does.
+  static Future<void> changePassword({
+    required String email,
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    try {
+      await _send(
+        'POST',
+        '/auth/login',
+        body: {'email': email.trim(), 'password': currentPassword},
+        auth: false,
+      );
+    } on ApiException catch (e) {
+      if (e.statusCode == 401) {
+        throw const ApiException(
+          'Your current password is not correct.',
+          statusCode: 401,
+        );
+      }
+      rethrow;
+    }
+    await _send(
+      'PATCH',
+      '/auth/change-password',
+      body: {'currentPassword': currentPassword, 'newPassword': newPassword},
+    );
+  }
+
+  // ── Push token ───────────────────────────────────────────────────────────
 
   static Future<void> saveFcmToken(
     String token,
     String platform,
     String deviceId,
-  ) async {
-    final url = Uri.parse('$baseUrl/notifications/fcm-token');
-    final headers = await _getHeaders();
-    final body = jsonEncode({
-      'token': token,
-      'platform': platform,
-      'deviceId': deviceId,
-    });
-    try {
-      final response = await http.post(url, headers: headers, body: body);
-      _logResponse('POST', url, response);
-    } catch (e) {
-      _logger.e('❌ [API ERROR] saveFcmToken: $e');
-    }
-  }
+  ) => _send(
+    'POST',
+    '/notifications/fcm-token',
+    body: {'token': token, 'platform': platform, 'deviceId': deviceId},
+  );
 
+  /// Best effort: signing out must work offline and with an expired session,
+  /// so a rejected request here must not start another sign-out.
   static Future<void> removeFcmToken(String token) async {
-    final url = Uri.parse('$baseUrl/notifications/fcm-token');
-    final headers = await _getHeaders();
     try {
-      final response = await http.delete(
-        url,
-        headers: headers,
-        body: jsonEncode({'token': token}),
-      );
-      _logResponse('DELETE', url, response);
-    } catch (e) {
-      _logger.e('❌ [API ERROR] removeFcmToken: $e');
-    }
-  }
-
-  static void _showBypassSnackBar(String message) {
-    try {
-      final context = navigatorKey.currentContext;
-      if (context != null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Row(
-              children: [
-                const Icon(Icons.shield_outlined, color: Colors.amberAccent),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    message,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            behavior: SnackBarBehavior.floating,
-            backgroundColor: const Color(0xFF2C5282),
-            duration: const Duration(seconds: 4),
-          ),
-        );
-      }
-    } catch (e) {
-      _logger.e('Error showing bypass snackbar: $e');
-    }
-  }
-
-  static Future<void> _handleUnauthorized(http.Response response) async {
-    if (response.statusCode == 401) {
-      _logger.w('⚠️ [AUTH] 401 Unauthorized - Logging out...');
-      await PushNotifications.unregister();
       final prefs = await SharedPreferences.getInstance();
-      await prefs.clear();
-
-      navigatorKey.currentState?.pushAndRemoveUntil(
-        MaterialPageRoute(builder: (_) => const LoginScreen()),
-        (route) => false,
-      );
+      final auth = prefs.getString('token');
+      if (auth == null || auth.isEmpty) return;
+      final request =
+          http.Request('DELETE', Uri.parse('$baseUrl/notifications/fcm-token'))
+            ..headers.addAll({
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $auth',
+            })
+            ..body = jsonEncode({'token': token});
+      await client.send(request).timeout(const Duration(seconds: 8));
+    } catch (e) {
+      _log('removeFcmToken failed: $e');
     }
   }
+
+  // ── Attendance ───────────────────────────────────────────────────────────
 
   static Future<Map<String, dynamic>> checkIn(
     String employeeId,
     double latitude,
     double longitude,
     String location,
-    String notes, {
-    bool isWorkFromHome = false,
-  }) async {
-    final url = Uri.parse('$baseUrl/attendance/check-in');
-    final headers = await _getHeaders();
-    final body = jsonEncode({
-      'employeeId': employeeId,
-      'latitude': latitude,
-      'longitude': longitude,
-      'location': location,
-      'notes': notes,
-      'isWorkFromHome': isWorkFromHome,
-      'isWfh': isWorkFromHome,
-      'workMode': isWorkFromHome ? 'wfh' : 'office',
-    });
-
-    _logRequest('POST', url, headers: headers, body: body);
-
-    try {
-      final response = await http.post(url, headers: headers, body: body);
-
-      _logResponse('POST', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData) as Map<String, dynamic>;
-
-        // Cache the successful check-in state
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(
-          'local_mock_attendance_today_$employeeId',
-          jsonEncode(data),
-        );
-        return data;
-      } else {
-        throw Exception('Check-in failed with status: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.w(
-        '⚠️ Attendance checkIn failure (network/403) - Simulating locally: $e',
-      );
-      try {
-        final mockAttendance = {
-          'id': 'mock-att-${DateTime.now().millisecondsSinceEpoch}',
-          '_id': 'mock-att-${DateTime.now().millisecondsSinceEpoch}',
-          'employeeId': employeeId,
-          'checkIn': DateTime.now().toIso8601String(),
-          'checkOut': null,
-          'latitude': latitude,
-          'longitude': longitude,
-          'location': location,
-          'notes': notes,
-          'isWorkFromHome': isWorkFromHome,
-          'isWfh': isWorkFromHome,
-          'workMode': isWorkFromHome ? 'wfh' : 'office',
-          'status': 'checked-in',
-        };
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(
-          'local_mock_attendance_today_$employeeId',
-          jsonEncode(mockAttendance),
-        );
-
-        _showBypassSnackBar(
-          isWorkFromHome
-              ? 'Bypass: Checked In successfully (Work From Home)!'
-              : 'Bypass: Checked In successfully (Office Mode)!',
-        );
-        return mockAttendance;
-      } catch (fallbackError) {
-        throw Exception('Check-in error: $e');
-      }
-    }
-  }
+    String notes,
+  ) async => _asMap(
+    await _send(
+      'POST',
+      '/attendance/check-in',
+      body: {
+        'employeeId': employeeId,
+        'latitude': latitude,
+        'longitude': longitude,
+        'location': location,
+        'notes': notes,
+      },
+    ),
+  );
 
   static Future<Map<String, dynamic>> checkOut(
     String attendanceId,
     double latitude,
     double longitude,
     String notes,
-  ) async {
-    final url = Uri.parse('$baseUrl/attendance/check-out');
-    final headers = await _getHeaders();
-    final body = jsonEncode({
-      'attendanceId': attendanceId,
-      'latitude': latitude,
-      'longitude': longitude,
-      'notes': notes,
-    });
+  ) async => _asMap(
+    await _send(
+      'POST',
+      '/attendance/check-out',
+      body: {
+        'attendanceId': attendanceId,
+        'latitude': latitude,
+        'longitude': longitude,
+        'notes': notes,
+      },
+    ),
+  );
 
-    _logRequest('POST', url, headers: headers, body: body);
-
-    try {
-      final response = await http.post(url, headers: headers, body: body);
-
-      _logResponse('POST', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData) as Map<String, dynamic>;
-
-        // Remove or update cached check-in
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.remove('local_mock_attendance_today_self');
-        // Retrieve and update the employee's specific today cache
-        final keys = prefs.getKeys();
-        for (final key in keys) {
-          if (key.startsWith('local_mock_attendance_today_')) {
-            final valStr = prefs.getString(key);
-            if (valStr != null) {
-              final val = jsonDecode(valStr);
-              if (val is Map &&
-                  (val['id'] == attendanceId || val['_id'] == attendanceId)) {
-                final Map<String, dynamic> updated = Map.from(val);
-                updated['checkOut'] = DateTime.now().toIso8601String();
-                updated['status'] = 'checked-out';
-                await prefs.setString(key, jsonEncode(updated));
-              }
-            }
-          }
-        }
-        return data;
-      } else {
-        throw Exception('Check-out failed with status: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.w(
-        '⚠️ Attendance checkOut failure (network/403) - Simulating locally: $e',
-      );
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        // Look up the attendance in today cache
-        String? targetKey;
-        Map<String, dynamic>? cachedData;
-        final keys = prefs.getKeys();
-        for (final key in keys) {
-          if (key.startsWith('local_mock_attendance_today_')) {
-            final valStr = prefs.getString(key);
-            if (valStr != null) {
-              final val = jsonDecode(valStr);
-              if (val is Map &&
-                  (val['id'] == attendanceId || val['_id'] == attendanceId)) {
-                targetKey = key;
-                cachedData = Map<String, dynamic>.from(val);
-                break;
-              }
-            }
-          }
-        }
-
-        final updatedAttendance =
-            cachedData ??
-            {
-              'id': attendanceId,
-              '_id': attendanceId,
-              'checkIn': DateTime.now()
-                  .subtract(const Duration(hours: 8))
-                  .toIso8601String(),
-              'latitude': latitude,
-              'longitude': longitude,
-              'location': 'Unknown Location',
-              'notes': notes,
-            };
-        updatedAttendance['checkOut'] = DateTime.now().toIso8601String();
-        updatedAttendance['status'] = 'checked-out';
-
-        if (targetKey != null) {
-          await prefs.setString(targetKey, jsonEncode(updatedAttendance));
-        } else {
-          await prefs.setString(
-            'local_mock_attendance_today_self',
-            jsonEncode(updatedAttendance),
-          );
-        }
-
-        _showBypassSnackBar('Bypass: Checked Out successfully!');
-        return updatedAttendance;
-      } catch (fallbackError) {
-        throw Exception('Check-out error: $e');
-      }
-    }
-  }
-
+  /// Today's record, or null when there is none yet.
   static Future<Map<String, dynamic>?> getTodayAttendance(
     String employeeId,
   ) async {
-    final url = Uri.parse('$baseUrl/attendance/today/$employeeId');
-    final headers = await _getHeaders();
-
-    _logRequest('GET', url, headers: headers);
-
-    try {
-      final response = await http.get(url, headers: headers);
-
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData);
-        if (data is Map<String, dynamic>) {
-          final prefs = await SharedPreferences.getInstance();
-          await prefs.setString(
-            'local_mock_attendance_today_$employeeId',
-            jsonEncode(data),
-          );
-          return data;
-        }
-        return null;
-      } else {
-        // Fetch from local cache if Vercel server returns errors
-        final prefs = await SharedPreferences.getInstance();
-        final cachedStr = prefs.getString(
-          'local_mock_attendance_today_$employeeId',
-        );
-        if (cachedStr != null) {
-          final cached = jsonDecode(cachedStr);
-          if (cached is Map<String, dynamic>) {
-            // Verify if the cache is from today to keep it accurate
-            final checkInStr = cached['checkIn'] ?? cached['createdAt'];
-            if (checkInStr != null) {
-              final checkInDate = DateTime.parse(checkInStr).toLocal();
-              final now = DateTime.now();
-              if (checkInDate.year == now.year &&
-                  checkInDate.month == now.month &&
-                  checkInDate.day == now.day) {
-                return cached;
-              }
-            }
-          }
-        }
-        return null;
-      }
-    } catch (e) {
-      _logger.w(
-        '⚠️ Failed to fetch today attendance - Fetching from local cache: $e',
-      );
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        final cachedStr = prefs.getString(
-          'local_mock_attendance_today_$employeeId',
-        );
-        if (cachedStr != null) {
-          final cached = jsonDecode(cachedStr);
-          if (cached is Map<String, dynamic>) {
-            final checkInStr = cached['checkIn'] ?? cached['createdAt'];
-            if (checkInStr != null) {
-              final checkInDate = DateTime.parse(checkInStr).toLocal();
-              final now = DateTime.now();
-              if (checkInDate.year == now.year &&
-                  checkInDate.month == now.month &&
-                  checkInDate.day == now.day) {
-                return cached;
-              }
-            }
-          }
-        }
-      } catch (_) {}
-      return null;
-    }
-  }
-
-
-
-  static Future<List<dynamic>> getEmployees({
-    String? userId,
-    String? companyId,
-    String? departmentId,
-    String? designationId,
-    String? search,
-  }) async {
-    final Map<String, String> queryParams = {};
-    if (userId != null) queryParams['userId'] = userId;
-    if (companyId != null) queryParams['companyId'] = companyId;
-    if (departmentId != null) queryParams['departmentId'] = departmentId;
-    if (designationId != null) queryParams['designationId'] = designationId;
-    if (search != null) queryParams['search'] = search;
-
-    final url = Uri.parse('$baseUrl/employees').replace(queryParameters: queryParams);
-    final headers = await _getHeaders();
-
-    _logRequest('GET', url, headers: headers);
-
-    try {
-      final response = await http.get(url, headers: headers);
-
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData);
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to fetch employees: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getEmployees: $e');
-      throw Exception('Failed to fetch employees: $e');
-    }
+    final data = await _send('GET', '/attendance/today/$employeeId');
+    return data is Map && data['id'] != null
+        ? Map<String, dynamic>.from(data)
+        : null;
   }
 
   static Future<List<dynamic>> getAttendanceHistory(
     String employeeId, {
     String? startDate,
     String? endDate,
-    String? status,
-  }) async {
-    String queryString = 'employeeId=$employeeId';
-    if (startDate != null) queryString += '&startDate=$startDate';
-    if (endDate != null) queryString += '&endDate=$endDate';
-    if (status != null && status != 'all') queryString += '&status=$status';
+  }) async => _asList(
+    await _send(
+      'GET',
+      '/attendance',
+      query: {
+        'employeeId': employeeId,
+        'startDate': startDate,
+        'endDate': endDate,
+      },
+    ),
+  );
 
-    final url = Uri.parse('$baseUrl/attendance?$queryString');
-    final headers = await _getHeaders();
+  /// Everyone's records of one day.
+  static Future<List<dynamic>> getTeamAttendance(
+    String? companyId,
+    String day,
+  ) async => _asList(
+    await _send(
+      'GET',
+      '/attendance',
+      query: {'companyId': companyId, 'startDate': day, 'endDate': day},
+    ),
+  );
 
-    _logRequest('GET', url, headers: headers);
+  // ── Work from home ───────────────────────────────────────────────────────
 
-    try {
-      final response = await http.get(url, headers: headers);
+  /// Asks HR to approve working from home. Checking in away from the office
+  /// only works on days that were approved.
+  static Future<Map<String, dynamic>> requestWorkFromHome({
+    required String employeeId,
+    required String startDate,
+    required String endDate,
+    required String reason,
+  }) async => _asMap(
+    await _send(
+      'POST',
+      '/wfh-requests',
+      body: {
+        'employeeId': employeeId,
+        'startDate': startDate,
+        'endDate': endDate,
+        'reason': reason,
+      },
+    ),
+  );
 
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
+  static Future<List<dynamic>> getWorkFromHomeRequests(String userId) async =>
+      _asList(
+        await _send('GET', '/wfh-requests', query: {'employeeId': userId}),
+      );
 
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData);
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to fetch attendance history');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getAttendanceHistory: $e');
-      return [];
-    }
+  /// The requests of everyone in the company. The server answers with those of
+  /// every company, so the others are left out here.
+  static Future<List<dynamic>> getTeamWorkFromHomeRequests(
+    String? companyId,
+  ) async => _ofCompany(await _send('GET', '/wfh-requests'), companyId);
+
+  static Future<void> decideWorkFromHome(
+    String requestId, {
+    required bool approve,
+    String comment = '',
+  }) => _send(
+    'PATCH',
+    '/wfh-requests/$requestId/status',
+    body: _decision(approve, comment),
+  );
+
+  /// Takes back one's own request while it is still pending.
+  static Future<void> withdrawWorkFromHome(String requestId) =>
+      _send('DELETE', '/wfh-requests/$requestId');
+
+  static Map<String, Object> _decision(bool approve, String comment) => {
+    'status': approve ? 'APPROVED' : 'REJECTED',
+    if (comment.trim().isNotEmpty) 'adminComment': comment.trim(),
+  };
+
+  static List<dynamic> _ofCompany(dynamic data, String? companyId) =>
+      _asList(data).where((record) {
+        final employee = record is Map ? record['employee'] : null;
+        final company = employee is Map ? employee['companyId'] : null;
+        return companyId == null || company == null || company == companyId;
+      }).toList();
+
+  // ── Employees ────────────────────────────────────────────────────────────
+
+  static Future<List<dynamic>> getEmployees({String? userId}) async =>
+      _asList(await _send('GET', '/employees', query: {'userId': userId}));
+
+  /// The signed-in user's own employee record, or null when they have none.
+  static Future<Map<String, dynamic>?> getMyEmployee(String userId) async {
+    final list = await getEmployees(userId: userId);
+    if (list.isEmpty || list.first is! Map) return null;
+    return Map<String, dynamic>.from(list.first as Map);
   }
 
-  // leave api
+  static Future<void> deleteEmployee(String employeeId) =>
+      _send('DELETE', '/employees/$employeeId');
 
-  static Future<List<dynamic>> getLeaveHistory(String employeeId) async {
-    final url = Uri.parse('$baseUrl/leaves?employeeId=$employeeId');
-    final headers = await _getHeaders();
+  /// Changes only the given fields. The server ignores `email` and `phone`
+  /// here. With `roleIds` it replaces all roles and tells the person.
+  static Future<void> updateEmployee(
+    String employeeId,
+    Map<String, Object> changes,
+  ) => _send('PUT', '/employees/$employeeId', body: changes);
 
-    _logRequest('GET', url, headers: headers);
+  /// The roles of the company, as `{id, name}`.
+  static Future<List<dynamic>> getRoles() async =>
+      _asList(await _send('GET', '/access-control/roles'));
 
-    try {
-      final response = await http.get(url, headers: headers);
+  static Future<List<dynamic>> getDepartments() async =>
+      _asList(await _send('GET', '/departments'));
 
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
+  static Future<List<dynamic>> getDesignations() async =>
+      _asList(await _send('GET', '/designations'));
 
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData);
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to fetch leave history');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getLeaveHistory: $e');
-      throw Exception('Failed to fetch leave history: $e');
-    }
-  }
+  static Future<String?> getLastEmployeeCode() async => _asMap(
+    await _send('GET', '/employees/last-code'),
+  )['lastCode']?.toString();
+
+  static Future<Map<String, dynamic>> createEmployee({
+    required String employeeCode,
+    required String firstName,
+    required String lastName,
+    required String email,
+    required String phone,
+    required String password,
+    required String hireDate,
+    String role = 'Employee',
+    String? departmentId,
+    String? designationId,
+  }) async => _asMap(
+    await _send(
+      'POST',
+      '/employees',
+      body: {
+        'employeeCode': employeeCode,
+        'firstName': firstName,
+        'lastName': lastName,
+        'email': email,
+        'phone': phone,
+        'password': password,
+        'role': role,
+        'hireDate': hireDate,
+        'departmentId': ?departmentId,
+        'designationId': ?designationId,
+      },
+    ),
+  );
+
+  // ── Leave ────────────────────────────────────────────────────────────────
+
+  static Future<List<dynamic>> getLeaveHistory(String employeeId) async =>
+      _asList(await _send('GET', '/leaves', query: {'employeeId': employeeId}));
+
+  /// The requests of everyone in the company.
+  static Future<List<dynamic>> getTeamLeaves() async =>
+      _asList(await _send('GET', '/leaves'));
+
+  /// HR's final word on a leave request. The server then updates the balance
+  /// and the attendance, and tells the person.
+  static Future<void> decideLeave(
+    String leaveId, {
+    required bool approve,
+    String comment = '',
+  }) => _send(
+    'PATCH',
+    '/leaves/$leaveId/status',
+    body: _decision(approve, comment),
+  );
+
+  /// The company's leave types with the days the user has left of each.
+  static Future<List<dynamic>> getMyLeaveBalances() async =>
+      _asList(await _send('GET', '/hr/leave/balances/me'));
 
   static Future<Map<String, dynamic>> applyLeave({
     required String employeeId,
     required String leaveType,
-    required String duration,
     required String startDate,
     required String endDate,
     required String reason,
-  }) async {
-    final url = Uri.parse('$baseUrl/leaves');
-    final headers = await _getHeaders();
-    final body = jsonEncode({
-      'employeeId': employeeId,
-      'type': leaveType,
-      'startDate': startDate,
-      'endDate': endDate,
-      'reason': reason,
-      'status': 'PENDING',
-    });
+    String? leaveTypeId,
+    bool halfDay = false,
+  }) async => _asMap(
+    await _send(
+      'POST',
+      '/leaves',
+      body: {
+        'employeeId': employeeId,
+        'type': leaveType,
+        'leaveTypeId': ?leaveTypeId,
+        'startDate': startDate,
+        'endDate': endDate,
+        'reason': reason,
+        'halfDay': halfDay,
+      },
+    ),
+  );
 
-    _logRequest('POST', url, headers: headers, body: body);
+  /// Takes back one's own request while it is still pending.
+  static Future<void> withdrawLeave(String leaveId) =>
+      _send('DELETE', '/leaves/$leaveId');
 
-    try {
-      final response = await http.post(url, headers: headers, body: body);
+  // ── Payslips ─────────────────────────────────────────────────────────────
 
-      _logResponse('POST', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final responseData = jsonDecode(response.body);
-        return _extractData(responseData) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to apply for leave: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] applyLeave: $e');
-      throw Exception('Apply leave error: $e');
-    }
+  /// Payslips that were sent or paid, newest first. Drafts are left out: the
+  /// server includes them when the caller is an admin.
+  static Future<List<Map<String, dynamic>>> getMyPayslips(String userId) async {
+    final data = await _send(
+      'GET',
+      '/finance/payroll',
+      query: {'employeeId': userId},
+    );
+    int period(Map<String, dynamic> p) =>
+        (int.tryParse('${p['year']}') ?? 0) * 100 +
+        (int.tryParse('${p['month']}') ?? 0);
+    return _asList(data)
+        .whereType<Map>()
+        .map((p) => Map<String, dynamic>.from(p))
+        .where(
+          (p) =>
+              const ['sent', 'paid'].contains('${p['status']}'.toLowerCase()),
+        )
+        .toList()
+      ..sort((a, b) => period(b).compareTo(period(a)));
   }
 
-  static Future<Map<String, dynamic>> updateLeaveStatus({
-    required String leaveId,
-    required String status,
-  }) async {
-    final url = Uri.parse('$baseUrl/leaves/$leaveId');
-    final headers = await _getHeaders();
-    final body = jsonEncode({'status': status});
-
-    _logRequest('PATCH', url, headers: headers, body: body);
-
-    try {
-      final response = await http.patch(url, headers: headers, body: body);
-      _logResponse('PATCH', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final responseData = jsonDecode(response.body);
-        return _extractData(responseData) as Map<String, dynamic>;
-      } else {
-        // Try PUT if PATCH fails
-        _logger.w('PATCH failed, attempting PUT...');
-        final putResponse = await http.put(url, headers: headers, body: body);
-        _logResponse('PUT', url, putResponse);
-        if (putResponse.statusCode == 200 || putResponse.statusCode == 201) {
-          final responseData = jsonDecode(putResponse.body);
-          return _extractData(responseData) as Map<String, dynamic>;
-        } else {
-          throw Exception('Failed to update leave: ${putResponse.body}');
-        }
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] updateLeaveStatus: $e');
-      throw Exception('Update leave error: $e');
-    }
-  }
-
-  // --- Task Management APIs ---
+  // ── Tasks ────────────────────────────────────────────────────────────────
 
   static Future<Map<String, dynamic>> createTask({
     required String title,
@@ -708,936 +618,93 @@ class ApiService {
     String? projectId,
     String? assigneeId,
   }) async {
-    final url = Uri.parse('$baseUrl/projects/tasks');
-    final headers = await _getHeaders();
-
-    final Map<String, dynamic> bodyMap = {
-      'title': title,
-      'description': description,
-      'companyId': companyId,
-    };
-    if (status != null) bodyMap['status'] = status;
-    if (priority != null) bodyMap['priority'] = priority;
-    if (dueDate != null) bodyMap['dueDate'] = dueDate;
-    if (projectId != null) bodyMap['projectId'] = projectId;
-    if (assigneeId != null) bodyMap['assigneeId'] = assigneeId;
-
-    final body = jsonEncode(bodyMap);
-
-    _logRequest('POST', url, headers: headers, body: body);
-
     try {
-      final response = await http.post(url, headers: headers, body: body);
-      _logResponse('POST', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final responseData = jsonDecode(response.body);
-        return _extractData(responseData) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to create task: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] createTask: $e');
-      throw Exception('Create task error: $e');
+      return _asMap(
+        await _send(
+          'POST',
+          '/projects/tasks',
+          body: {
+            'title': title,
+            'description': description,
+            'companyId': companyId,
+            'status': ?status,
+            'priority': ?priority,
+            'dueDate': ?dueDate,
+            'projectId': ?projectId,
+            'assigneeId': ?assigneeId,
+          },
+        ),
+      );
+    } on ApiException catch (e) {
+      if (!e.isForbidden) rethrow;
+      throw const ApiException(
+        'You do not have permission to create tasks. Please ask your admin.',
+        statusCode: 403,
+      );
     }
   }
 
-  static Future<List<dynamic>> fetchTasksByCompany(String companyId) async {
-    final url = Uri.parse(
-      '$baseUrl/projects/tasks/company?companyId=$companyId',
-    );
-    final headers = await _getHeaders();
+  static Future<List<dynamic>> getProjects(String companyId) async =>
+      _asList(await _send('GET', '/projects', query: {'companyId': companyId}));
 
-    _logRequest('GET', url, headers: headers);
-
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData);
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to fetch tasks by company: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] fetchTasksByCompany: $e');
-      throw Exception('Fetch tasks error: $e');
-    }
-  }
-
-  static Future<List<dynamic>> fetchTasksByProject(String projectId) async {
-    final url = Uri.parse('$baseUrl/projects/tasks?projectId=$projectId');
-    final headers = await _getHeaders();
-
-    _logRequest('GET', url, headers: headers);
-
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData);
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to fetch tasks by project: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] fetchTasksByProject: $e');
-      throw Exception('Fetch tasks error: $e');
-    }
-  }
-
-  /// Due, unfinished tasks that should be ringing for the signed-in user.
-  /// Null when the server cannot be reached — the caller should keep the alarm.
-  static Future<Map<String, dynamic>?> fetchTaskAlarm() async {
-    final url = Uri.parse('$baseUrl/projects/tasks/alarm');
-    final headers = await _getHeaders();
-    try {
-      final response = await http
-          .get(url, headers: headers)
-          .timeout(const Duration(seconds: 8));
-      await _handleUnauthorized(response);
-      if (response.statusCode != 200) return null;
-      final extracted = _extractData(jsonDecode(response.body));
-      if (extracted is Map) return Map<String, dynamic>.from(extracted);
-      return null;
-    } catch (e) {
-      _logger.w('Task alarm status unavailable: $e');
-      return null;
-    }
-  }
+  /// Every task the signed-in user may see.
+  static Future<List<dynamic>> fetchTasksByCompany(String companyId) async =>
+      _asList(
+        await _send(
+          'GET',
+          '/projects/tasks/company',
+          query: {'companyId': companyId},
+        ),
+      );
 
   static Future<Map<String, dynamic>> updateTask({
     required String taskId,
     String? status,
     String? priority,
-  }) async {
-    final url = Uri.parse('$baseUrl/projects/tasks/$taskId');
-    final headers = await _getHeaders();
+  }) async => _asMap(
+    await _send(
+      'PUT',
+      '/projects/tasks/$taskId',
+      body: {'status': ?status, 'priority': ?priority},
+    ),
+  );
 
-    final Map<String, dynamic> bodyMap = {};
-    if (status != null) bodyMap['status'] = status;
-    if (priority != null) bodyMap['priority'] = priority;
-
-    final body = jsonEncode(bodyMap);
-
-    _logRequest('PUT', url, headers: headers, body: body);
-
+  /// Due, unfinished tasks that should be ringing for the signed-in user.
+  /// Null when nobody is signed in or the server cannot answer — the caller
+  /// should then keep the alarm as it is.
+  static Future<Map<String, dynamic>?> fetchTaskAlarm() async {
+    final prefs = await SharedPreferences.getInstance();
+    if ((prefs.getString('token') ?? '').isEmpty) return null;
     try {
-      final response = await http.put(url, headers: headers, body: body);
-      _logResponse('PUT', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        final extracted = _extractData(responseData);
-        final map = extracted is Map
-            ? Map<String, dynamic>.from(extracted)
-            : <String, dynamic>{'id': taskId};
-        map['synced'] = true;
-        return map;
-      } else {
-        _logger.w(
-          '⚠️ Server error ${response.statusCode} in updateTask - Simulating locally',
-        );
-        final prefs = await SharedPreferences.getInstance();
-        if (status != null) {
-          await prefs.setString('local_mock_task_status_$taskId', status);
-        }
-        if (priority != null) {
-          await prefs.setString('local_mock_task_priority_$taskId', priority);
-        }
-
-        _showBypassSnackBar('Simulated task update: status set to $status!');
-
-        final Map<String, dynamic> res = {'id': taskId, 'synced': false};
-        if (status != null) res['status'] = status;
-        if (priority != null) res['priority'] = priority;
-        return res;
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] updateTask: $e');
-      throw Exception('Update task error: $e');
+      final data = await _send(
+        'GET',
+        '/projects/tasks/alarm',
+        timeout: const Duration(seconds: 8),
+      );
+      return data is Map ? Map<String, dynamic>.from(data) : null;
+    } on ApiException catch (e) {
+      _log('Task alarm status unavailable: $e');
+      return null;
     }
   }
 
-  static Future<Map<String, dynamic>> createEmployee({
-    required String firstName,
-    required String lastName,
-    required String email,
-    required String phone,
-    required String role,
-    required String hireDate,
-    String? password,
-    String? companyId,
-    String? departmentId,
-    String? designationId,
-    String? salary,
-  }) async {
-    final url = Uri.parse('$baseUrl/employees');
-    final headers = await _getHeaders();
+  // ── Notifications, announcements, documents ──────────────────────────────
 
-    final Map<String, dynamic> bodyMap = {
-      'firstName': firstName,
-      'lastName': lastName,
-      'email': email,
-      'phone': phone,
-      'role': role,
-      'hireDate': hireDate,
-      if (password != null) 'password': password,
-      if (companyId != null) 'companyId': companyId,
-      if (departmentId != null) 'departmentId': departmentId,
-      if (designationId != null) 'designationId': designationId,
-      if (salary != null) 'salary': salary,
-    };
+  /// The current user's notifications, newest first.
+  static Future<List<dynamic>> getMyNotifications() async =>
+      _asList(await _send('GET', '/notifications/mine'));
 
-    final body = jsonEncode(bodyMap);
+  static Future<void> markAllNotificationsRead() =>
+      _send('POST', '/notifications/mark-read');
 
-    _logRequest('POST', url, headers: headers, body: body);
+  static Future<void> clearNotifications() =>
+      _send('DELETE', '/notifications/clear');
 
-    try {
-      final response = await http.post(url, headers: headers, body: body);
-      _logResponse('POST', url, response);
-      await _handleUnauthorized(response);
+  /// Company announcements, pinned ones first.
+  static Future<List<dynamic>> getAnnouncements() async =>
+      _asList(await _send('GET', '/hr/announcements'));
 
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final responseData = jsonDecode(response.body);
-        return _extractData(responseData) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to create employee: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] createEmployee: $e');
-      throw Exception('Create employee error: $e');
-    }
-  }
-
-  // --- Work From Home (WFH) APIs ---
-
-  static Future<List<dynamic>> getWfhRequests() async {
-    final url = Uri.parse('$baseUrl/wfh-requests');
-    final headers = await _getHeaders();
-
-    _logRequest('GET', url, headers: headers);
-
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData);
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to fetch WFH requests: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getWfhRequests: $e');
-      throw Exception('Failed to fetch WFH requests: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> getWfhRequestById(String wfhRequestId) async {
-    final url = Uri.parse('$baseUrl/wfh-requests/$wfhRequestId');
-    final headers = await _getHeaders();
-
-    _logRequest('GET', url, headers: headers);
-
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        return _extractData(responseData) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to fetch WFH request details: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getWfhRequestById: $e');
-      throw Exception('Failed to fetch WFH request details: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> createWfhRequest({
-    required String employeeId,
-    required String startDate,
-    required String endDate,
-    required String reason,
-  }) async {
-    final url = Uri.parse('$baseUrl/wfh-requests');
-    final headers = await _getHeaders();
-    final body = jsonEncode({
-      'employeeId': employeeId,
-      'startDate': startDate,
-      'endDate': endDate,
-      'reason': reason,
-    });
-
-    _logRequest('POST', url, headers: headers, body: body);
-
-    try {
-      final response = await http.post(url, headers: headers, body: body);
-      _logResponse('POST', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final responseData = jsonDecode(response.body);
-        return _extractData(responseData) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to create WFH request: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] createWfhRequest: $e');
-      throw Exception('Create WFH request error: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> updateWfhRequestStatus({
-    required String wfhRequestId,
-    required String status,
-    String? adminComment,
-  }) async {
-    final url = Uri.parse('$baseUrl/wfh-requests/$wfhRequestId/status');
-    final headers = await _getHeaders();
-    final body = jsonEncode({
-      'status': status,
-      'adminComment': adminComment,
-    });
-
-    _logRequest('PATCH', url, headers: headers, body: body);
-
-    try {
-      final response = await http.patch(url, headers: headers, body: body);
-      _logResponse('PATCH', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        final responseData = jsonDecode(response.body);
-        return _extractData(responseData) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to update WFH request status: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] updateWfhRequestStatus: $e');
-      throw Exception('Update WFH request status error: $e');
-    }
-  }
-
-  static Future<void> deleteWfhRequest({required String wfhRequestId}) async {
-    final url = Uri.parse('$baseUrl/wfh-requests/$wfhRequestId');
-    final headers = await _getHeaders();
-
-    _logRequest('DELETE', url, headers: headers);
-
-    try {
-      final response = await http.delete(url, headers: headers);
-      _logResponse('DELETE', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode != 200 && response.statusCode != 204) {
-        throw Exception('Failed to delete WFH request: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] deleteWfhRequest: $e');
-      throw Exception('Delete WFH request error: $e');
-    }
-  }
-
-  // --- Payslip APIs ---
-
-  static Future<List<dynamic>> getPayslips(String employeeId) async {
-    final url = Uri.parse('$baseUrl/payslips?employeeId=$employeeId');
-    final headers = await _getHeaders();
-
-    _logRequest('GET', url, headers: headers);
-
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData);
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to fetch payslips: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getPayslips: $e');
-      // Return a mock list as fallback if the backend hasn't deployed the endpoint yet, to prevent app crash
-      return [
-        {
-          'id': 'pay_001',
-          'month': 'May 2026',
-          'payPeriod': '01 May 2026 - 31 May 2026',
-          'grossSalary': 4500.0,
-          'deductions': 450.0,
-          'netSalary': 4050.0,
-          'status': 'Paid',
-          'pdfUrl': 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf',
-        },
-        {
-          'id': 'pay_002',
-          'month': 'April 2026',
-          'payPeriod': '01 Apr 2026 - 30 Apr 2026',
-          'grossSalary': 4500.0,
-          'deductions': 450.0,
-          'netSalary': 4050.0,
-          'status': 'Paid',
-          'pdfUrl': 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf',
-        },
-      ];
-    }
-  }
-
-  static Future<String> getPayslipPdfUrl(String payslipId) async {
-    final url = Uri.parse('$baseUrl/payslips/$payslipId/pdf');
-    final headers = await _getHeaders();
-
-    _logRequest('GET', url, headers: headers);
-
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-
-      if (response.statusCode == 200) {
-        final responseData = jsonDecode(response.body);
-        final data = _extractData(responseData);
-        if (data is Map && data.containsKey('pdfUrl')) {
-          return data['pdfUrl'].toString();
-        }
-        return 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf';
-      } else {
-        return 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf';
-      }
-    } catch (e) {
-      _logger.w('⚠️ Error getting payslip PDF URL: $e');
-      return 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf';
-    }
-  }
-
-  // --- Dashboard Metrics & Feed ---
-
-  static Future<Map<String, dynamic>> getDashboardMetrics(String companyId) async {
-    final url = Uri.parse('$baseUrl/dashboard/metrics?companyId=$companyId');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to get dashboard metrics: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getDashboardMetrics: $e');
-      throw Exception('Dashboard metrics error: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> getDashboardCharts(String companyId) async {
-    final url = Uri.parse('$baseUrl/dashboard/charts?companyId=$companyId');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to get dashboard charts: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getDashboardCharts: $e');
-      throw Exception('Dashboard charts error: $e');
-    }
-  }
-
-  static Future<List<dynamic>> getDashboardFeed(String companyId) async {
-    final url = Uri.parse('$baseUrl/dashboard/feed?companyId=$companyId');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        final data = _extractData(jsonDecode(response.body));
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to get dashboard feed: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getDashboardFeed: $e');
-      throw Exception('Dashboard feed error: $e');
-    }
-  }
-
-  // --- Notifications APIs ---
-
-  static Future<List<dynamic>> getNotifications() async {
-    final url = Uri.parse('$baseUrl/notifications/mine');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        final data = _extractData(jsonDecode(response.body));
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to get notifications: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getNotifications: $e');
-      throw Exception('Notifications error: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> markAllNotificationsRead() async {
-    final url = Uri.parse('$baseUrl/notifications/mark-read');
-    final headers = await _getHeaders();
-    _logRequest('POST', url, headers: headers);
-    try {
-      final response = await http.post(url, headers: headers);
-      _logResponse('POST', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to mark notifications read: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] markAllNotificationsRead: $e');
-      throw Exception('Mark read error: $e');
-    }
-  }
-
-  static Future<void> clearNotifications() async {
-    final url = Uri.parse('$baseUrl/notifications/clear');
-    final headers = await _getHeaders();
-    _logRequest('DELETE', url, headers: headers);
-    try {
-      final response = await http.delete(url, headers: headers);
-      _logResponse('DELETE', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode != 200 && response.statusCode != 204) {
-        throw Exception('Failed to clear notifications: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] clearNotifications: $e');
-      throw Exception('Clear notifications error: $e');
-    }
-  }
-
-  // --- Finance & Payroll APIs ---
-
-  static Future<List<dynamic>> getPayroll({
-    String? employeeId,
-    String? companyId,
-    int? month,
-    int? year,
-  }) async {
-    final Map<String, String> queryParams = {};
-    if (employeeId != null) queryParams['employeeId'] = employeeId;
-    if (companyId != null) queryParams['companyId'] = companyId;
-    if (month != null) queryParams['month'] = month.toString();
-    if (year != null) queryParams['year'] = year.toString();
-
-    final uri = Uri.parse('$baseUrl/finance/payroll').replace(queryParameters: queryParams);
-    final headers = await _getHeaders();
-    _logRequest('GET', uri, headers: headers);
-    try {
-      final response = await http.get(uri, headers: headers);
-      _logResponse('GET', uri, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        final data = _extractData(jsonDecode(response.body));
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to get payroll: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getPayroll: $e');
-      throw Exception('Payroll error: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> getFinanceSummary(
-    String companyId, {
-    int? month,
-    int? year,
-  }) async {
-    final Map<String, String> queryParams = {'companyId': companyId};
-    if (month != null) queryParams['month'] = month.toString();
-    if (year != null) queryParams['year'] = year.toString();
-
-    final uri = Uri.parse('$baseUrl/finance/summary').replace(queryParameters: queryParams);
-    final headers = await _getHeaders();
-    _logRequest('GET', uri, headers: headers);
-    try {
-      final response = await http.get(uri, headers: headers);
-      _logResponse('GET', uri, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to get finance summary: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getFinanceSummary: $e');
-      throw Exception('Finance summary error: $e');
-    }
-  }
-
-  static Future<List<dynamic>> getExpenses(String companyId) async {
-    final url = Uri.parse('$baseUrl/finance/expenses?companyId=$companyId');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        final data = _extractData(jsonDecode(response.body));
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to get expenses: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getExpenses: $e');
-      throw Exception('Expenses error: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> createExpense({
-    required String companyId,
-    required String description,
-    required double amount,
-    required String category,
-    String? date,
-    String? status,
-  }) async {
-    final url = Uri.parse('$baseUrl/finance/expenses');
-    final headers = await _getHeaders();
-    final Map<String, dynamic> bodyMap = {
-      'companyId': companyId,
-      'description': description,
-      'amount': amount,
-      'category': category,
-      if (date != null) 'date': date,
-      if (status != null) 'status': status,
-    };
-    final body = jsonEncode(bodyMap);
-    _logRequest('POST', url, headers: headers, body: body);
-    try {
-      final response = await http.post(url, headers: headers, body: body);
-      _logResponse('POST', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to create expense: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] createExpense: $e');
-      throw Exception('Create expense error: $e');
-    }
-  }
-
-  // --- Roles & Permissions APIs ---
-
-  static Future<List<dynamic>> getRoles(String companyId) async {
-    final url = Uri.parse('$baseUrl/access-control/roles?companyId=$companyId');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        final data = _extractData(jsonDecode(response.body));
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to get roles: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getRoles: $e');
-      throw Exception('Roles error: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> createRole({
-    required String name,
-    required String description,
-    required String companyId,
-    required List<String> permissionIds,
-  }) async {
-    final url = Uri.parse('$baseUrl/access-control/roles');
-    final headers = await _getHeaders();
-    final body = jsonEncode({
-      'name': name,
-      'description': description,
-      'companyId': companyId,
-      'permissionIds': permissionIds,
-    });
-    _logRequest('POST', url, headers: headers, body: body);
-    try {
-      final response = await http.post(url, headers: headers, body: body);
-      _logResponse('POST', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to create role: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] createRole: $e');
-      throw Exception('Create role error: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> updateRole(
-    String id, {
-    required String name,
-    required String description,
-    required List<String> permissionIds,
-  }) async {
-    final url = Uri.parse('$baseUrl/access-control/roles/$id');
-    final headers = await _getHeaders();
-    final body = jsonEncode({
-      'name': name,
-      'description': description,
-      'permissionIds': permissionIds,
-    });
-    _logRequest('PUT', url, headers: headers, body: body);
-    try {
-      final response = await http.put(url, headers: headers, body: body);
-      _logResponse('PUT', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to update role: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] updateRole: $e');
-      throw Exception('Update role error: $e');
-    }
-  }
-
-  static Future<void> deleteRole(String id) async {
-    final url = Uri.parse('$baseUrl/access-control/roles/$id');
-    final headers = await _getHeaders();
-    _logRequest('DELETE', url, headers: headers);
-    try {
-      final response = await http.delete(url, headers: headers);
-      _logResponse('DELETE', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode != 200 && response.statusCode != 204) {
-        throw Exception('Failed to delete role: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] deleteRole: $e');
-      throw Exception('Delete role error: $e');
-    }
-  }
-
-  static Future<List<dynamic>> getPermissions() async {
-    final url = Uri.parse('$baseUrl/access-control/permissions');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        final data = _extractData(jsonDecode(response.body));
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to get permissions: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getPermissions: $e');
-      throw Exception('Permissions error: $e');
-    }
-  }
-
-  // --- Departments & Designations APIs ---
-
-  static Future<List<dynamic>> getDepartments(String companyId) async {
-    final url = Uri.parse('$baseUrl/departments?companyId=$companyId');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        final data = _extractData(jsonDecode(response.body));
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to get departments: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getDepartments: $e');
-      throw Exception('Departments error: $e');
-    }
-  }
-
-  static Future<List<dynamic>> getDesignations(String companyId) async {
-    final url = Uri.parse('$baseUrl/designations?companyId=$companyId');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        final data = _extractData(jsonDecode(response.body));
-        return data is List ? data : [];
-      } else {
-        throw Exception('Failed to get designations: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getDesignations: $e');
-      throw Exception('Designations error: $e');
-    }
-  }
-
-  // --- Company Profile & GST APIs ---
-
-  static Future<Map<String, dynamic>> getCompanyProfile(String id) async {
-    final url = Uri.parse('$baseUrl/system-company/id/$id');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to get company profile: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getCompanyProfile: $e');
-      throw Exception('Company profile error: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> updateCompanyProfile(String id, Map<String, dynamic> data) async {
-    final url = Uri.parse('$baseUrl/system-company/$id');
-    final headers = await _getHeaders();
-    final body = jsonEncode(data);
-    _logRequest('PATCH', url, headers: headers, body: body);
-    try {
-      final response = await http.patch(url, headers: headers, body: body);
-      _logResponse('PATCH', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to update company profile: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] updateCompanyProfile: $e');
-      throw Exception('Update company profile error: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> getCompanyGstDocs(String id) async {
-    final url = Uri.parse('$baseUrl/companies/$id');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to get GST docs: ${response.statusCode}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getCompanyGstDocs: $e');
-      throw Exception('Get GST docs error: $e');
-    }
-  }
-
-  static Future<Map<String, dynamic>> updateCompanyGstDocs(String id, Map<String, dynamic> data) async {
-    final url = Uri.parse('$baseUrl/companies/$id');
-    final headers = await _getHeaders();
-    final body = jsonEncode(data);
-    _logRequest('PATCH', url, headers: headers, body: body);
-    try {
-      final response = await http.patch(url, headers: headers, body: body);
-      _logResponse('PATCH', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200 || response.statusCode == 201) {
-        return _extractData(jsonDecode(response.body)) as Map<String, dynamic>;
-      } else {
-        throw Exception('Failed to update GST docs: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] updateCompanyGstDocs: $e');
-      throw Exception('Update GST docs error: $e');
-    }
-  }
-
-  static Future<void> deleteEmployee(String employeeId) async {
-    final url = Uri.parse('$baseUrl/employees/$employeeId');
-    final headers = await _getHeaders();
-    _logRequest('DELETE', url, headers: headers);
-    try {
-      final response = await http.delete(url, headers: headers);
-      _logResponse('DELETE', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode != 200 && response.statusCode != 204) {
-        throw Exception('Failed to delete employee: ${response.body}');
-      }
-    } catch (e) {
-      _logger.e('❌ [API ERROR] deleteEmployee: $e');
-      throw Exception('Delete employee error: $e');
-    }
-  }
-
-  // --- Notifications ---
-
-  /// The current user's notifications (task assignments, updates, etc).
-  /// Returns newest-first; each item is normalised to a plain map.
-  static Future<List<dynamic>> getMyNotifications() async {
-    final url = Uri.parse('$baseUrl/notifications/mine');
-    final headers = await _getHeaders();
-    _logRequest('GET', url, headers: headers);
-    try {
-      final response = await http.get(url, headers: headers);
-      _logResponse('GET', url, response);
-      await _handleUnauthorized(response);
-      if (response.statusCode == 200) {
-        final data = _extractData(jsonDecode(response.body));
-        return data is List ? data : [];
-      }
-      return [];
-    } catch (e) {
-      _logger.e('❌ [API ERROR] getMyNotifications: $e');
-      return [];
-    }
-  }
-
+  /// `{policies: [...], received: [...]}` for the signed-in user.
+  static Future<Map<String, dynamic>> getMyDocuments() async =>
+      _asMap(await _send('GET', '/documents/me'));
 }

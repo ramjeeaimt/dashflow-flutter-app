@@ -1,21 +1,24 @@
-import 'package:dashflow/features/task/task_page.dart';
-import 'package:flutter/material.dart';
-import 'package:dashflow/features/dashboard/pages/home_page_locations.dart';
-import 'package:iconsax/iconsax.dart';
-import 'package:dashflow/core/api/api_service.dart';
-import 'package:dashflow/core/notifications/push_notifications.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:convert';
 import 'dart:async';
-import 'package:intl/intl.dart';
-import 'package:dashflow/features/auth/pages/login_screen.dart';
-import 'package:geolocator/geolocator.dart';
-import 'package:dashflow/features/activities/pages/location_page.dart';
-
-import 'package:dashflow/features/leaves/pages/leaves_screen.dart';
-import 'package:dashflow/features/activities/pages/attendance_history_page.dart';
-import 'package:dashflow/features/wfh/pages/wfh_screen.dart';
 import 'dart:math' as math;
+
+import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/core/api/user_session.dart';
+import 'package:dashflow/features/activities/pages/attendance_history_page.dart';
+import 'package:dashflow/features/activities/pages/location_page.dart';
+import 'package:dashflow/features/dashboard/pages/home_page_locations.dart';
+import 'package:dashflow/features/dashboard/widgets/home_page_frame.dart';
+import 'package:dashflow/features/employees/pages/employees_list_screen.dart';
+import 'package:dashflow/features/leaves/pages/leaves_screen.dart';
+import 'package:dashflow/features/payslip/pages/payslip_list_screen.dart';
+import 'package:dashflow/features/task/task_page.dart';
+import 'package:dashflow/features/task/task_status.dart';
+import 'package:dashflow/features/wfh/pages/wfh_screen.dart';
+import 'package:dashflow/shared/ui/app_ui.dart';
+import 'package:dashflow/shared/utils/attendance_status.dart';
+import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:iconsax/iconsax.dart';
+import 'package:intl/intl.dart';
 
 class DashboardPage extends StatefulWidget {
   const DashboardPage({super.key});
@@ -24,1330 +27,575 @@ class DashboardPage extends StatefulWidget {
   State<DashboardPage> createState() => _DashboardPageState();
 }
 
-class _DashboardPageState extends State<DashboardPage> {
-  void showSnack(String msg) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), behavior: SnackBarBehavior.floating),
-    );
-  }
-
-  bool isPopUpVisible = false;
-  String attendanceStatus = "Clock-In"; // Clock-In or Clock-Out
+class _DashboardPageState extends State<DashboardPage>
+    with WidgetsBindingObserver {
+  // Clock-In, Clock-Out, Completed, Off (a day without check-in, such as
+  // leave) or Error (today's status could not be loaded).
+  String attendanceStatus = "Clock-In";
+  String offDayLabel = "";
+  DateTime _loadedDay = DateUtils.dateOnly(DateTime.now());
+  bool _refreshing = false;
   String? attendanceId;
   String? employeeId;
   bool isLoading = true;
 
   // User Data
-  String userName = "Loading...";
-  String userRole = "Employee";
-  String userEmail = "";
-  // sdfsd
-  // Time Info
-  String clockInTime = "--:--";
-  String clockOutTime = "--:--";
-  String workingHours = "--h --m";
-  String currentDate = "";
-  String currentTime = "";
+  String userName = "";
+
+  /// How long this person works a day: their own shift, else the opening hours
+  /// of the company. Null when neither is filled in.
+  Duration? _workDay;
+  bool _seesTeam = false;
 
   DateTime? checkInDateTime;
   DateTime? checkOutDateTime;
 
-  // Activity History
-  List<dynamic> activityHistory = [];
+  /// This week's records by day, or null while they are not known.
+  Map<String, String>? _week;
+  List<dynamic>? openTasks; // null while loading
+  String? tasksError;
+  Map<String, dynamic>? announcement;
   Timer? _timer;
 
   @override
   void initState() {
     super.initState();
-    _updateDateTime();
-    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      _updateDateTime();
-    });
-    _fetchAttendanceStatus();
+    WidgetsBinding.instance.addObserver(this);
+    // Only hours and minutes are shown, so there is no need to redraw every
+    // second.
+    _timer = Timer.periodic(const Duration(seconds: 15), (_) => _tick());
+    _refresh();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     super.dispose();
   }
 
-  void _updateDateTime() {
-    final now = DateTime.now();
-    if (mounted) {
-      setState(() {
-        currentDate = DateFormat('EEEE, dd MMMM').format(now);
-        currentTime = DateFormat('hh:mm:ss a').format(now);
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // The location page is open on top of this one: it refreshes on return.
+    final onTop = ModalRoute.of(context)?.isCurrent ?? true;
+    if (state == AppLifecycleState.resumed && onTop) _refresh();
+  }
 
-        if (attendanceStatus == "Clock-Out" && checkInDateTime != null) {
-          final duration = now.difference(checkInDateTime!);
-          final hours = duration.inHours;
-          final minutes = duration.inMinutes.remainder(60);
-          workingHours = "${hours}h ${minutes}m (Live)";
-        }
-      });
+  Future<void> _refresh() async {
+    if (_refreshing) return;
+    _refreshing = true;
+    try {
+      await Future.wait([
+        _fetchAttendanceStatus(),
+        _loadTasks(),
+        _loadAnnouncement(),
+      ]);
+    } finally {
+      _refreshing = false;
     }
   }
 
-  DateTime? _parseUtcTime(String? dateStr, String? timeStr) {
-    // debugPrint("Parsing time: date=$dateStr, time=$timeStr");
-    if (dateStr == null || timeStr == null) return null;
-    try {
-      // Ensure date is YYYY-MM-DD
-      final datePart = dateStr.contains('T') ? dateStr.split('T')[0] : dateStr;
-      // Construct ISO string (Treat as local)
-      final isoStr = "${datePart}T$timeStr";
-      final dt = DateTime.parse(isoStr);
-      // debugPrint("Parsed $isoStr to $dt");
-      return dt;
-    } catch (e) {
-      debugPrint("Error parsing time: $e");
-      return null;
+  void _tick() {
+    final now = DateTime.now();
+    // Past midnight, yesterday's check-in must not stay on screen: checking
+    // out against it would change yesterday's record.
+    if (!DateUtils.isSameDay(now, _loadedDay)) {
+      _loadedDay = DateUtils.dateOnly(now);
+      isLoading = true;
+      _refresh();
     }
+    if (mounted) setState(() {});
+  }
+
+  /// Time worked today, still counting while checked in.
+  Duration get _worked {
+    final start = checkInDateTime;
+    if (start == null) return Duration.zero;
+    final time = (checkOutDateTime ?? DateTime.now()).difference(start);
+    return time.isNegative ? Duration.zero : time;
+  }
+
+  static String _hm(Duration d) =>
+      '${d.inHours}h ${d.inMinutes.remainder(60).toString().padLeft(2, '0')}m';
+
+  static String _clock(DateTime? time) =>
+      time == null ? '--:--' : DateFormat('hh:mm a').format(time);
+
+  static String _dayKey(DateTime date) => DateFormat('yyyy-MM-dd').format(date);
+
+  static DateTime get _monday {
+    final today = DateUtils.dateOnly(DateTime.now());
+    return DateUtils.addDaysToDate(today, 1 - today.weekday);
   }
 
   Future<void> _fetchAttendanceStatus() async {
     if (!mounted) return;
-    setState(() {
-      isLoading = true;
-    });
+    // What is on screen stays there during a refresh. The button and the status
+    // only wait when there is nothing to show yet, or nothing that still counts.
+    final quiet =
+        !isLoading &&
+        attendanceStatus != "Error" &&
+        DateUtils.isSameDay(_loadedDay, DateTime.now());
+    if (!quiet) setState(() => isLoading = true);
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final userStr = prefs.getString('user');
-      if (userStr != null) {
-        final user = jsonDecode(userStr);
-        final userId = user['id'];
+      final session = await UserSession.load();
+      if (session == null || !mounted) return;
+      setState(() {
+        employeeId = session.id;
+        userName = session.name;
+        _seesTeam = session.seesTeam;
+      });
 
+      try {
+        final attendance = await ApiService.getTodayAttendance(session.id);
+        if (mounted) setState(() => _applyAttendance(attendance));
+      } catch (e) {
+        debugPrint("Today's attendance unavailable: $e");
+        if (mounted) setState(() => attendanceStatus = "Error");
+      }
+
+      try {
+        final records = await ApiService.getAttendanceHistory(
+          session.id,
+          startDate: _dayKey(_monday),
+          endDate: _dayKey(DateTime.now()),
+        );
         if (mounted) {
           setState(() {
-            employeeId = userId; // Setting it directly from user data
-            userName = _capitalize(
-              "${user['firstName'] ?? ''} ${user['lastName'] ?? ''}".trim(),
-            );
-            if (userName.isEmpty) userName = "User";
-            userEmail = user['email'] ?? '';
-            if (user['roles'] != null) {
-              if (user['roles'] is List && user['roles'].isNotEmpty) {
-                final firstRole = user['roles'][0];
-                if (firstRole is Map) {
-                  userRole = _capitalize(firstRole['name'] ?? "Employee");
-                } else {
-                  userRole = _capitalize(firstRole.toString());
-                }
-              } else if (user['roles'] is String) {
-                userRole = _capitalize(user['roles']);
-              }
+            // The office hours only count when the person has no shift of their
+            // own, which is not known before this answer.
+            _workDay = session.workDay;
+            for (final r in records.whereType<Map>()) {
+              final own = r['employee'];
+              if (own is! Map) continue;
+              _workDay =
+                  UserSession.timeBetween(own['startTime'], own['endTime']) ??
+                  _workDay;
+              break;
             }
+            _week = {
+              for (final r in records.whereType<Map>())
+                '${r['date']}'.split('T').first: '${r['status']}',
+            };
           });
         }
-
-        // Get today's attendance using the assigned employeeId
-        if (employeeId != null) {
-          final attendance = await ApiService.getTodayAttendance(employeeId!);
-          debugPrint("RAW ATTENDANCE DATA: $attendance"); // DEBUG LOG
-
-          if (attendance != null) {
-            String? date = attendance['date'];
-            String? checkInStr = attendance['checkInTime'];
-            String? checkOutStr = attendance['checkOutTime'];
-
-            debugPrint("ID: ${attendance['id']}"); // DEBUG LOG
-            debugPrint(
-              "Date: $date, CheckIn: $checkInStr, CheckOut: $checkOutStr",
-            ); // DEBUG LOG
-
-            DateTime? checkIn = _parseUtcTime(date, checkInStr);
-            DateTime? checkOut = _parseUtcTime(date, checkOutStr);
-
-            if (mounted) {
-              setState(() {
-                checkInDateTime = checkIn;
-                checkOutDateTime = checkOut;
-
-                if (checkIn != null) {
-                  clockInTime = DateFormat('hh:mm a').format(checkIn);
-                }
-                if (checkOut != null) {
-                  clockOutTime = DateFormat('hh:mm a').format(checkOut);
-                  attendanceStatus = "Completed";
-
-                  // Calculate working hours
-                  final duration = checkOut.difference(checkIn!);
-                  final hours = duration.inHours;
-                  final minutes = duration.inMinutes.remainder(60);
-                  workingHours = "${hours}h ${minutes}m";
-                } else {
-                  attendanceStatus = "Clock-Out";
-                  attendanceId = attendance['id'];
-                  debugPrint("Set attendanceId to $attendanceId"); // DEBUG LOG
-                }
-              });
-            }
-          } else {
-            if (mounted) {
-              setState(() {
-                checkInDateTime = null;
-                checkOutDateTime = null;
-                attendanceStatus = "Clock-In";
-                clockInTime = "--:--";
-                clockOutTime = "--:--";
-                workingHours = "--h --m";
-              });
-            }
-          }
-
-          // Get Activity History
-          final history = await ApiService.getAttendanceHistory(employeeId!);
-          if (mounted) {
-            setState(() {
-              activityHistory = history;
-            });
-          }
-        }
+      } catch (e) {
+        debugPrint("This week's attendance unavailable: $e");
+        if (mounted) setState(() => _week = null);
       }
-    } catch (e) {
-      debugPrint("Error fetching attendance: $e");
     } finally {
-      if (mounted) {
-        setState(() {
-          isLoading = false;
-        });
+      if (!quiet && mounted) setState(() => isLoading = false);
+    }
+  }
+
+  void _applyAttendance(Map<String, dynamic>? attendance) {
+    _loadedDay = DateUtils.dateOnly(DateTime.now());
+    final checkIn = AttendanceStatus.parseTime(
+      attendance?['date'],
+      attendance?['checkInTime'],
+    );
+    final checkOut = AttendanceStatus.parseTime(
+      attendance?['date'],
+      attendance?['checkOutTime'],
+    );
+    checkInDateTime = checkIn;
+    checkOutDateTime = checkOut;
+    attendanceId = attendance?['id']?.toString();
+    offDayLabel = "";
+
+    if (attendance == null) {
+      attendanceStatus = "Clock-In";
+    } else if (checkIn == null) {
+      // Leave and absent days have a record without any check-in.
+      attendanceStatus = "Off";
+      offDayLabel = AttendanceStatus.label(attendance['status']);
+    } else if (checkOut == null) {
+      attendanceStatus = "Clock-Out";
+    } else {
+      attendanceStatus = "Completed";
+    }
+  }
+
+  Future<void> _loadTasks() async {
+    try {
+      final session = await UserSession.load();
+      final companyId = session?.companyId;
+      if (session == null || companyId == null) {
+        if (mounted) setState(() => openTasks = []);
+        return;
       }
+      final tasks = await ApiService.fetchTasksByCompany(companyId);
+      final mine = tasks
+          .whereType<Map>()
+          .where(
+            (t) =>
+                isTaskOf(session.id, t) && TaskStatus.of(t) != TaskStatus.done,
+          )
+          .toList();
+      if (!mounted) return;
+      setState(() {
+        openTasks = mine;
+        tasksError = null;
+      });
+    } catch (e) {
+      if (mounted) setState(() => tasksError = e.toString());
     }
   }
 
-  Future<void> _doLogout() async {
-    debugPrint("User logging out..."); // Debug log
-    await PushNotifications.unregister();
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.clear();
-    debugPrint("SharedPreferences cleared.");
-    if (mounted) {
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(builder: (context) => const LoginScreen()),
-        (route) => false,
-      );
+  Future<void> _loadAnnouncement() async {
+    try {
+      final all = await ApiService.getAnnouncements();
+      final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+      final current = all.whereType<Map>().where((a) {
+        final expires = a['expiresOn']?.toString() ?? '';
+        return expires.isEmpty || expires.compareTo(today) >= 0;
+      });
+      if (!mounted) return;
+      setState(() {
+        announcement = current.isEmpty
+            ? null
+            : Map<String, dynamic>.from(current.first);
+      });
+    } catch (e) {
+      // Not worth an error on the home page; the banner just stays away.
+      debugPrint('Announcements unavailable: $e');
     }
   }
 
-  Future<void> _logout() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => Dialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        backgroundColor: Colors.white,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: Colors.red.shade50,
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  Iconsax.logout,
-                  color: Colors.red.shade400,
-                  size: 32,
-                ),
-              ),
-              const SizedBox(height: 18),
-              const Text(
-                'Logout?',
-                style: TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF1F2937),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                'Are you sure you want to logout\nfrom your account?',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 14,
-                  color: Colors.grey.shade500,
-                  height: 1.5,
-                ),
-              ),
-              const SizedBox(height: 26),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: () => Navigator.of(ctx).pop(false),
-                      style: OutlinedButton.styleFrom(
-                        side: BorderSide(
-                          color: Colors.grey.shade300,
-                          width: 1.5,
-                        ),
-                        padding: const EdgeInsets.symmetric(vertical: 13),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      child: const Text(
-                        'No',
-                        style: TextStyle(
-                          color: Color(0xFF1F2937),
-                          fontWeight: FontWeight.w600,
-                          fontSize: 15,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: ElevatedButton(
-                      onPressed: () => Navigator.of(ctx).pop(true),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.red.shade400,
-                        padding: const EdgeInsets.symmetric(vertical: 13),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        elevation: 0,
-                      ),
-                      child: const Text(
-                        'Yes, Logout',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 15,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
+  void _openTasks([String? taskId]) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => TaskPage(focusTaskId: taskId)),
+    );
+    if (mounted) _loadTasks();
+  }
+
+  void _openAttendanceHistory() {
+    if (employeeId == null) {
+      showMessage(context, 'Loading your profile, please wait.');
+      return;
+    }
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) =>
+            AttendanceHistoryPage(employeeId: employeeId!, userName: userName),
       ),
     );
-    if (confirmed == true) await _doLogout();
   }
 
-  void _handleAttendanceClick() async {
+  Future<void> _handleAttendanceClick() async {
     if (employeeId == null) {
-      showSnack("Please wait while we load your profile...");
+      showMessage(context, 'Loading your profile, please wait.');
       return;
     }
-
-    if (attendanceStatus == "Completed") {
-      showSnack("Attendance already completed for today");
+    if (attendanceStatus == "Error") {
+      _refresh();
       return;
     }
+    if (attendanceStatus == "Completed" || attendanceStatus == "Off") return;
 
-    if (attendanceStatus == "Clock-Out") {
-      // Show confirmation dialog before checking out
-      bool? confirm = await showDialog<bool>(
-        context: context,
-        builder: (context) {
-          return AlertDialog(
-            backgroundColor: Colors.white,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(20),
-            ),
-            title: const Text(
-              "End Work Day?",
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: Color(0xFF36617E),
-              ),
-            ),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  "Are you sure you want to checkout?\n\nYou won't be able to check in again today.",
-                  style: TextStyle(fontSize: 14),
-                ),
-                const SizedBox(height: 15),
-                Text(
-                  "Working Time: $workingHours",
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 16,
-                  ),
-                ),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context, false),
-                child: const Text(
-                  "Cancel",
-                  style: TextStyle(color: Colors.grey),
-                ),
-              ),
-              ElevatedButton(
-                onPressed: () => Navigator.pop(context, true),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFF36617E),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                ),
-                child: const Text(
-                  "Check Out",
-                  style: TextStyle(color: Colors.white),
-                ),
-              ),
-            ],
-          );
-        },
+    final checkingOut = attendanceStatus == "Clock-Out";
+    if (checkingOut) {
+      final sure = await confirmAction(
+        context,
+        title: 'End work day?',
+        message:
+            'You have worked ${_hm(_worked)}. You cannot check in again today.',
+        action: 'Check out',
       );
+      if (!sure || !mounted) return;
+    }
 
-      if (confirm != true) {
+    // Set loading so it cannot be tapped twice while the permission is read.
+    setState(() => isLoading = true);
+    final permission = await Geolocator.checkPermission();
+    if (!mounted) return;
+    if (permission != LocationPermission.whileInUse &&
+        permission != LocationPermission.always) {
+      final goOn = await showAppSheet<bool>(
+        context,
+        (_) => const LocationPermissionSheet(),
+      );
+      if (!mounted) return;
+      if (goOn != true) {
+        setState(() => isLoading = false);
         return;
       }
     }
 
-    // Set loading so user can't tap it multiple times while location permissions load
-    setState(() {
-      isLoading = true;
-    });
-
-    final permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.whileInUse ||
-        permission == LocationPermission.always) {
-      // Directly navigate
-      if (!mounted) return;
-      String preStatus = attendanceStatus;
-      await Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => LocationConfirmPage(
-            isCheckIn: attendanceStatus == "Clock-In",
-            employeeId: employeeId,
-            attendanceId: attendanceId,
-          ),
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => LocationConfirmPage(
+          isCheckIn: !checkingOut,
+          employeeId: employeeId,
+          attendanceId: attendanceId,
         ),
-      );
-      // fetch status when we return
-      await _fetchAttendanceStatus();
-
-      // Show celebration if just checked out
-      if (preStatus == "Clock-Out" &&
-          attendanceStatus == "Completed" &&
-          mounted) {
-        showSnack("🎉 Workday completed. Total Working Time: $workingHours");
-      }
-    } else {
-      if (mounted) {
-        setState(() {
-          isLoading = false; // Reset loading so they can interact again
-          isPopUpVisible = true;
-        });
-      }
+      ),
+    );
+    await _fetchAttendanceStatus();
+    if (checkingOut && attendanceStatus == "Completed" && mounted) {
+      showMessage(context, 'Work day complete. You worked ${_hm(_worked)}.');
     }
   }
 
-  Widget _buildAttendanceButton() {
-    String btnText = "Check In";
-    IconData btnIcon = Icons.location_on;
-    Color iconColor = const Color(0xFF36617E);
-    String subText = "Tap to start your work day";
-
-    if (isLoading) {
-      btnText = "Loading...";
-      subText = "Please wait";
-    } else if (attendanceStatus == "Clock-Out") {
-      btnText = "Check Out";
-      btnIcon = Icons.stop_circle_outlined;
-      iconColor = Colors.orange.shade800;
-      subText = "End your work day";
-    } else if (attendanceStatus == "Completed") {
-      btnText = "Work Completed";
-      btnIcon = Icons.check_circle_outline;
-      iconColor = Colors.green;
-      subText = "You've checked out for today";
-    }
-
-    return GestureDetector(
-      onTap: isLoading || attendanceStatus == "Completed"
-          ? null
-          : _handleAttendanceClick,
-      child: Container(
-        width: double.infinity,
-        margin: const EdgeInsets.symmetric(horizontal: 20),
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(25),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.1),
-              blurRadius: 15,
-              offset: const Offset(0, 5),
-            ),
-          ],
-        ),
-        child: Opacity(
-          opacity: (isLoading || attendanceStatus == "Completed") ? 0.6 : 1.0,
-          child: Column(
-            children: [
-              if (isLoading)
-                const SizedBox(
-                  height: 30,
-                  width: 30,
-                  child: CircularProgressIndicator(
-                    color: Color(0xFF36617E),
-                    strokeWidth: 3,
-                  ),
-                )
-              else
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(btnIcon, color: iconColor, size: 28),
-                    const SizedBox(width: 8),
-                    Text(
-                      btnText,
-                      style: TextStyle(
-                        color: iconColor,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 20,
-                      ),
-                    ),
-                  ],
-                ),
-              if (!isLoading) const SizedBox(height: 6),
-              if (!isLoading)
-                Text(
-                  subText,
-                  style: TextStyle(color: Colors.grey.shade600, fontSize: 13),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildProgressBar() {
-    double hoursWorked = 0;
-    if (checkInDateTime != null) {
-      final now = attendanceStatus == "Completed" && checkOutDateTime != null
-          ? checkOutDateTime!
-          : DateTime.now();
-      final duration = now.difference(checkInDateTime!);
-      hoursWorked = math.max(0, duration.inMinutes / 60.0);
-    }
-
-    double progress = (hoursWorked / 8.0).clamp(0.0, 1.0);
-    int h = hoursWorked.floor();
-    int m = ((hoursWorked - h) * 60).round();
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                "Daily Progress",
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              Text(
-                "${h}h ${m}m / 8h",
-                style: const TextStyle(color: Colors.white70, fontSize: 13),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(10),
-            child: LinearProgressIndicator(
-              value: progress,
-              backgroundColor: Colors.white.withValues(alpha: 0.2),
-              valueColor: AlwaysStoppedAnimation<Color>(
-                progress >= 1.0 ? Colors.greenAccent : Colors.white,
-              ),
-              minHeight: 8,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.white,
-      body: Stack(
-        children: [
-          CustomScrollView(
-            slivers: [
-              SliverAppBar(
-                expandedHeight: 410.0,
-                pinned: true,
-                backgroundColor: const Color(0xFF36617E),
-                elevation: 0,
-                automaticallyImplyLeading: false,
-                flexibleSpace: FlexibleSpaceBar(
-                  background: Container(
-                    decoration: const BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [
-                          Color(0xFF36617E),
-                          Color(0xFF5386A4),
-                        ], // Primary to Lighter variant
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                      borderRadius: BorderRadius.only(
-                        bottomLeft: Radius.circular(30),
-                        bottomRight: Radius.circular(30),
-                      ),
-                    ),
-                    padding: const EdgeInsets.fromLTRB(20, 50, 20, 20),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        // Profile
-                        Row(
-                          children: [
-                            CircleAvatar(
-                              radius: 25,
-                              backgroundColor: Colors.white.withValues(
-                                alpha: 0.25,
-                              ),
-                              child: Text(
-                                userName
-                                    .split(' ')
-                                    .where((w) => w.isNotEmpty)
-                                    .take(2)
-                                    .map((w) => w[0].toUpperCase())
-                                    .join(),
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 18,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  userName,
-                                  style: const TextStyle(
-                                    fontSize: 16,
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                Text(
-                                  userRole,
-                                  style: const TextStyle(
-                                    fontSize: 13,
-                                    color: Colors.white70,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const Spacer(),
-                            IconButton(
-                              icon: const Icon(
-                                Iconsax.logout,
-                                color: Colors.white,
-                              ),
-                              onPressed: _logout,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 20),
-
-                        // Clock Section
-                        Center(
-                          child: Column(
-                            children: [
-                              Text(
-                                currentTime,
-                                style: const TextStyle(
-                                  fontSize: 38,
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                              Text(
-                                currentDate,
-                                style: const TextStyle(color: Colors.white70),
-                              ),
-                              const SizedBox(height: 15),
-                              _buildAttendanceButton(),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 20),
-
-                        // Time Info
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceAround,
-                          children: [
-                            TimeInfo(title: "Clock-In", time: clockInTime),
-                            TimeInfo(title: "Clock-Out", time: clockOutTime),
-                            TimeInfo(title: "Working Hrs", time: workingHours),
-                          ],
-                        ),
-
-                        if (checkInDateTime != null) ...[
-                          const SizedBox(height: 15),
-                          _buildProgressBar(),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-
-              SliverPadding(
-                padding: const EdgeInsets.only(top: 20, bottom: 100),
-                sliver: SliverList(
-                  delegate: SliverChildListDelegate([
-                    // Quick Actions
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16.0),
-                      child: GridView.count(
-                        crossAxisCount: 2,
-                        shrinkWrap: true,
-                        physics: const NeverScrollableScrollPhysics(),
-                        childAspectRatio: 1.25,
-                        mainAxisSpacing: 16,
-                        crossAxisSpacing: 16,
-                        children: [
-                          ActionIcon(
-                            icon: Iconsax.calendar_edit,
-                            label: "Leave",
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => const LeaveScreen(),
-                              ),
-                            ),
-                          ),
-                          ActionIcon(
-                            icon: Iconsax.task_square,
-                            label: "Tasks",
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => const TaskPage(),
-                              ),
-                            ),
-                          ),
-                          ActionIcon(
-                            icon: Iconsax.calendar_tick,
-                            label: "Attendance",
-                            onTap: () {
-                              if (employeeId != null) {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) => AttendanceHistoryPage(
-                                      employeeId: employeeId!,
-                                      userName: userName,
-                                    ),
-                                  ),
-                                );
-                              } else {
-                                showSnack("Loading profile, please wait...");
-                              }
-                            },
-                          ),
-                          ActionIcon(
-                            icon: Icons.home_work_outlined,
-                            label: "WFH",
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => const WfhScreen(),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                    const SizedBox(height: 25),
-
-                    // Company Announcement Banner
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 20),
-                      child: Container(
-                        padding: const EdgeInsets.all(20),
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            colors: [
-                              Colors.orange.shade300,
-                              Colors.orange.shade600,
-                            ],
-                            begin: Alignment.topLeft,
-                            end: Alignment.bottomRight,
-                          ),
-                          borderRadius: BorderRadius.circular(20),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.orange.withValues(alpha: 0.3),
-                              blurRadius: 10,
-                              offset: const Offset(0, 5),
-                            ),
-                          ],
-                        ),
-                        child: Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.2),
-                                shape: BoxShape.circle,
-                              ),
-                              child: const Icon(
-                                Iconsax.notification_bing,
-                                color: Colors.white,
-                                size: 30,
-                              ),
-                            ),
-                            const SizedBox(width: 15),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: const [
-                                  Text(
-                                    "Company Announcement",
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 16,
-                                    ),
-                                  ),
-                                  SizedBox(height: 5),
-                                  Text(
-                                    "Townhall meeting tomorrow at 10 AM. Don't forget!",
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 25),
-
-                    // Assigned Tasks Section
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text(
-                                "Assigned Tasks",
-                                style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.bold,
-                                  color: Color(0xFF36617E),
-                                ),
-                              ),
-                              Text(
-                                "See All",
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  color: Colors.blue.shade600,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 15),
-                          taskItem(
-                            "Update Client Presentation",
-                            "Today, 5:00 PM",
-                            "Pending",
-                          ),
-                          taskItem(
-                            "Review Monthly Reports",
-                            "Tomorrow, 12:00 PM",
-                            "Completed",
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 25),
-
-                    // Attendance History Section
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              const Text(
-                                "Attendance History",
-                                style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.bold,
-                                  color: Color(0xFF36617E),
-                                ),
-                              ),
-                              Text(
-                                "See All",
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  color: Colors.blue.shade600,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 15),
-                          if (activityHistory.isEmpty)
-                            Container(
-                              padding: const EdgeInsets.all(20),
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: Colors.grey.shade50,
-                                borderRadius: BorderRadius.circular(15),
-                                border: Border.all(color: Colors.grey.shade200),
-                              ),
-                              child: const Text(
-                                "No attendance history found",
-                                style: TextStyle(color: Colors.grey),
-                              ),
-                            )
-                          else
-                            ...activityHistory.take(5).map((history) {
-                              final dateStr = history['date'] ?? '';
-                              String formattedDate = dateStr;
-                              try {
-                                final rawDate = dateStr.contains('T')
-                                    ? dateStr.split('T')[0]
-                                    : dateStr;
-                                formattedDate = DateFormat(
-                                  'dd MMM yyyy',
-                                ).format(DateTime.parse(rawDate));
-                              } catch (_) {}
-
-                              // Helper: parse time from date + time strings
-                              DateTime? parseTime(String? tStr) {
-                                if (tStr == null || tStr.isEmpty) return null;
-                                try {
-                                  final d = dateStr.contains('T')
-                                      ? dateStr.split('T')[0]
-                                      : dateStr;
-                                  return DateTime.parse('${d}T$tStr');
-                                } catch (_) {
-                                  return null;
-                                }
-                              }
-
-                              final checkIn = parseTime(history['checkInTime']);
-                              final checkOut = parseTime(history['checkOutTime']);
-
-                              final checkInFmt = checkIn != null
-                                  ? DateFormat('hh:mm a').format(checkIn)
-                                  : '--:--';
-                              final checkOutFmt = checkOut != null
-                                  ? DateFormat('hh:mm a').format(checkOut)
-                                  : '--:--';
-
-                              String workHrs = '--';
-                              if (checkIn != null && checkOut != null) {
-                                final dur = checkOut.difference(checkIn);
-                                workHrs =
-                                    '${dur.inHours}h ${dur.inMinutes.remainder(60)}m';
-                              }
-
-                              final status = (history['status'] ?? 'present')
-                                  .toString();
-
-                              return _buildHistoryCard(
-                                formattedDate,
-                                checkInFmt,
-                                checkOutFmt,
-                                workHrs,
-                                status,
-                              );
-                            }),
-                        ],
-                      ),
-                    ),
-                  ]),
-                ),
-              ),
-            ],
-          ),
-
-          if (isPopUpVisible)
-            Positioned.fill(
-              child: Container(
-                color: Colors.black.withValues(
-                  alpha: 0.3,
-                ), // Optional background dim
-                alignment: Alignment.center,
-                child: LocationPopup(
-                  isCheckIn: attendanceStatus == "Clock-In",
-                  employeeId: employeeId,
-                  attendanceId: attendanceId,
-                  onClose: () {
-                    if (mounted) {
-                      setState(() {
-                        isPopUpVisible = false;
-                      });
-                    }
-                    // Refresh status after popup closes (assuming check-in/out might have happened)
-                    _fetchAttendanceStatus();
-                  },
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  /// Dynamic attendance history card showing Check-In, Check-Out, Hours & status
-  Widget _buildHistoryCard(
-    String date,
-    String checkIn,
-    String checkOut,
-    String workHrs,
-    String status,
-  ) {
-    Color statusColor;
-    switch (status.toLowerCase()) {
-      case 'present':
-        statusColor = Colors.green;
-        break;
-      case 'absent':
-        statusColor = Colors.red;
-        break;
-      case 'late':
-        statusColor = Colors.orange;
-        break;
-      case 'half_day':
-        statusColor = Colors.purple;
-        break;
-      default:
-        statusColor = Colors.blue;
-    }
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.grey.shade100),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.04),
-            blurRadius: 8,
-            offset: const Offset(0, 3),
-          ),
-        ],
-      ),
-      child: Column(
-        children: [
-          // Date row + status badge
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF36617E).withValues(alpha: 0.08),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: const Icon(
-                      Iconsax.calendar_1,
-                      color: Color(0xFF36617E),
-                      size: 18,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Text(
-                    date,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 14,
-                      color: Color(0xFF1F2937),
-                    ),
-                  ),
-                ],
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 4,
-                ),
-                decoration: BoxDecoration(
-                  color: statusColor.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Text(
-                  status.toUpperCase(),
-                  style: TextStyle(
-                    color: statusColor,
-                    fontSize: 10,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 0.5,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          // Check-In / Check-Out / Working Hours row
-          Row(
-            children: [
-              _buildTimePill(
-                icon: Iconsax.login,
-                label: 'Check In',
-                time: checkIn,
-                color: Colors.green,
-              ),
-              const SizedBox(width: 8),
-              _buildTimePill(
-                icon: Iconsax.logout,
-                label: 'Check Out',
-                time: checkOut,
-                color: Colors.orange,
-              ),
-              const SizedBox(width: 8),
-              _buildTimePill(
-                icon: Iconsax.clock,
-                label: 'Hours',
-                time: workHrs,
-                color: Colors.blue,
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildTimePill({
-    required IconData icon,
-    required String label,
-    required String time,
-    required Color color,
-  }) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
-        decoration: BoxDecoration(
-          color: color.withValues(alpha: 0.06),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Column(
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(icon, size: 12, color: color),
-                const SizedBox(width: 3),
-                Text(
-                  label,
-                  style: TextStyle(fontSize: 10, color: Colors.grey.shade500),
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Text(
-              time,
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                fontSize: 12,
-                color: color,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// Capitalizes each word in a string
-  String _capitalize(String text) {
-    if (text.isEmpty) return text;
-    return text
-        .split(' ')
-        .map(
-          (w) =>
-              w.isEmpty ? w : w[0].toUpperCase() + w.substring(1).toLowerCase(),
-        )
-        .join(' ');
-  }
-
-  // Task item widget
-  Widget taskItem(String title, String dueDate, String status) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
-      child: Row(
-        children: [
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: const Color(0xFF36617E).withValues(alpha: 0.1),
-              borderRadius: const BorderRadius.all(Radius.circular(8)),
-            ),
-            child: const Icon(Iconsax.task_square, color: Color(0xFF36617E)),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 15,
-                  ),
-                ),
-                Text(
-                  "Due: $dueDate",
-                  style: const TextStyle(color: Colors.grey, fontSize: 13),
-                ),
-              ],
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: status == "Pending"
-                  ? Colors.orange.shade100
-                  : Colors.green.shade100,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Text(
-              status,
-              style: TextStyle(
-                color: status == "Pending"
-                    ? Colors.orange.shade800
-                    : Colors.green.shade800,
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// Time Info Widget
-class TimeInfo extends StatelessWidget {
-  final String title, time;
-  const TimeInfo({super.key, required this.title, required this.time});
+  void _open(Widget page) =>
+      Navigator.push(context, MaterialPageRoute(builder: (_) => page));
 
   @override
   Widget build(BuildContext context) {
-    return Column(
+    final note = announcement;
+    return HomePageFrame(
+      userName: userName,
+      onRefresh: _refresh,
+      top: _buildToday(),
       children: [
-        Text(
-          time,
-          style: const TextStyle(
-            color: Colors.white,
-            fontWeight: FontWeight.bold,
-            fontSize: 16,
-          ),
-        ),
-        Text(title, style: const TextStyle(color: Colors.white70)),
+        _buildShortcuts(),
+        if (note != null) _buildAnnouncement(note),
+        _buildWeek(),
+        _buildTasks(),
       ],
     );
   }
-}
 
-// Action Icon Widget
-class ActionIcon extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-  const ActionIcon({
-    super.key,
-    required this.icon,
-    required this.label,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFE2E8F0)),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.02),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
+  /// Today's attendance and the button that changes it.
+  Widget _buildToday() {
+    final (String status, Color color) = switch (attendanceStatus) {
+      "Clock-Out" => ('Working', AppColors.success),
+      "Completed" => ('Day complete', AppColors.success),
+      "Off" => (offDayLabel, AppColors.warning),
+      "Error" => ('Not available', AppColors.error),
+      _ when isLoading => ('Loading...', AppColors.mutedForeground),
+      _ => ('Not checked in', AppColors.warning),
+    };
+    final String? note = switch (attendanceStatus) {
+      "Off" => 'Today is already marked, so there is nothing to do.',
+      "Error" => "Could not load today's attendance.",
+      _ => null,
+    };
+    final String? button = switch (attendanceStatus) {
+      "Clock-Out" => 'Check out',
+      "Error" => 'Try again',
+      "Clock-In" => 'Check in',
+      _ => null,
+    };
+    final full = _workDay;
+    return HomeCard(
+      title: DateFormat('EEEE, d MMM').format(DateTime.now()),
+      badge: Pill(status, color, solid: color == AppColors.success),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          HomeProgress(
+            value: full == null
+                ? 0
+                : math.min(1, _worked.inSeconds / full.inSeconds),
+            color: attendanceStatus == "Completed"
+                ? AppColors.success
+                : AppColors.primary,
+            number: _hm(_worked),
+            caption: full == null ? 'worked' : 'of ${_short(full)}',
+            facts: [
+              HomeFact(
+                Icons.login_rounded,
+                AppColors.success,
+                'In time',
+                _clock(checkInDateTime),
+                bold: true,
+              ),
+              HomeFact(
+                Icons.logout_rounded,
+                AppColors.warning,
+                'Out time',
+                _clock(checkOutDateTime),
+                bold: true,
+              ),
+            ],
           ),
+          if (note != null) ...[Gap.l, InlineNote(note, color: color)],
+          if (button != null) ...[
+            Gap.l,
+            SizedBox(
+              height: AppSize.controlMedium,
+              child: AppButton(
+                button,
+                busy: isLoading,
+                onPressed: _handleAttendanceClick,
+              ),
+            ),
+          ],
         ],
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(16),
-        child: Material(
-          color: Colors.transparent,
-          child: InkWell(
-            onTap: onTap,
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF36617E).withValues(alpha: 0.08),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(icon, color: const Color(0xFF36617E), size: 28),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  label,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF1E293B),
-                  ),
-                ),
-              ],
+    );
+  }
+
+  static String _short(Duration d) =>
+      d.inMinutes % 60 == 0 ? '${d.inHours}h' : _hm(d);
+
+  Widget _buildShortcuts() => HomeShortcuts([
+    // Five fit in a row. Attendance also opens from "This week" below.
+    if (!_seesTeam)
+      (
+        icon: Iconsax.calendar_tick5,
+        color: AppColors.primary,
+        label: 'Attendance',
+        onTap: _openAttendanceHistory,
+      ),
+    (
+      icon: Iconsax.calendar_edit5,
+      color: AppColors.accent,
+      label: 'Leave',
+      onTap: () => _open(const LeaveScreen()),
+    ),
+    (
+      icon: Iconsax.house_25,
+      color: AppColors.info,
+      label: 'WFH',
+      onTap: () => _open(const WfhScreen()),
+    ),
+    (
+      icon: Iconsax.task_square5,
+      color: AppColors.warning,
+      label: 'Tasks',
+      onTap: _openTasks,
+    ),
+    (
+      icon: Iconsax.receipt_25,
+      color: AppColors.success,
+      label: 'Payslips',
+      onTap: () => _open(const PayslipListScreen()),
+    ),
+    if (_seesTeam)
+      (
+        icon: Iconsax.people5,
+        color: AppColors.primary,
+        label: 'Team',
+        onTap: () => _open(const EmployeesListScreen()),
+      ),
+  ]);
+
+  Widget _buildAnnouncement(Map<String, dynamic> note) {
+    final title = note['title']?.toString() ?? 'Announcement';
+    final body = note['body']?.toString() ?? '';
+    return AppGroup(
+      shadow: false,
+      children: [
+        AppRow(
+          leading: const IconTile(
+            Icons.campaign_rounded,
+            color: AppColors.warning,
+            round: true,
+          ),
+          title: title,
+          subtitle: body,
+          chevron: true,
+          onTap: () => showAppSheet<void>(
+            context,
+            (_) => AppSheet(
+              title: title,
+              children: [Text(body, style: AppText.body)],
             ),
           ),
         ),
+      ],
+    );
+  }
+
+  Widget _buildTasks() {
+    final tasks = openTasks;
+    final String? message = tasksError != null
+        ? tasksError!
+        : tasks == null
+        ? 'Loading...'
+        : tasks.isEmpty
+        ? 'Nothing pending. You are all caught up.'
+        : null;
+    if (message != null) {
+      return HomeCard.message(
+        'My tasks',
+        message,
+        action: 'See all',
+        onAction: _openTasks,
+      );
+    }
+    return HomeCard(
+      title: 'My tasks',
+      action: 'See all',
+      onAction: _openTasks,
+      rows: true,
+      child: Column(
+        children: [for (final task in tasks!.take(3)) _taskRow(task)],
       ),
+    );
+  }
+
+  Widget _taskRow(dynamic task) {
+    final raw = (task['dueDate'] ?? task['deadline'])?.toString();
+    final due = raw == null ? null : DateTime.tryParse(raw)?.toLocal();
+    final overdue = due != null && due.isBefore(DateTime.now());
+    final priority = task['priority']?.toString() ?? '';
+    final color = AppColors.priorityColor(priority);
+    return AppRow(
+      leading: IconTile(Iconsax.task_square5, color: color, round: true),
+      title: task['title']?.toString() ?? 'Untitled task',
+      subtitle: due == null
+          ? 'No due date'
+          : 'Due ${DateFormat('d MMM, hh:mm a').format(due)}',
+      trailing: overdue
+          ? const Pill('Overdue', AppColors.error)
+          : priority.isEmpty
+          ? null
+          : Pill(UserSession.titleCase(priority), color),
+      onTap: () => _openTasks(task['id']?.toString()),
+    );
+  }
+
+  Widget _buildWeek() {
+    final week = _week;
+    if (week == null) {
+      return HomeCard.message(
+        'This week',
+        isLoading ? 'Loading...' : 'Attendance is not available.',
+        action: 'History',
+        onAction: _openAttendanceHistory,
+      );
+    }
+    final today = DateUtils.dateOnly(DateTime.now());
+    return HomeCard(
+      title: 'This week',
+      action: 'History',
+      onAction: _openAttendanceHistory,
+      rows: true,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: AppSpace.s),
+        child: Row(
+          children: [
+            for (var i = 0; i < 7; i++)
+              Expanded(
+                child: _weekDay(
+                  DateUtils.addDaysToDate(_monday, i),
+                  today,
+                  week,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _weekDay(DateTime date, DateTime today, Map<String, String> week) {
+    final status = week[_dayKey(date)];
+    return DayCell(
+      name: DateFormat('E').format(date),
+      day: date.day,
+      status: status == null ? null : AttendanceStatus.color(status),
+      selected: date == today,
+      enabled: !date.isAfter(today),
+      semanticLabel:
+          '${DateFormat('EEEE').format(date)}: '
+          '${status == null ? 'no record' : AttendanceStatus.label(status)}',
     );
   }
 }

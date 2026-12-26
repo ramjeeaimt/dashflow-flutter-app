@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -9,7 +10,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:dashflow/company/pages/notifications_page.dart';
 import 'package:dashflow/core/notifications/task_alarm.dart';
-import 'package:dashflow/core/theme/app_colors.dart';
+import 'package:dashflow/shared/ui/app_ui.dart';
 import 'package:dashflow/features/payslip/pages/payslip_list_screen.dart';
 import 'package:dashflow/features/task/new_task_alert_screen.dart';
 import 'package:dashflow/features/task/task_page.dart';
@@ -17,21 +18,20 @@ import 'package:dashflow/main.dart';
 
 const _pendingKey = 'arrival_pending';
 
-/// Android Notification.FLAG_INSISTENT: repeat the sound until the user acts.
+/// Android's Notification.FLAG_INSISTENT: repeat the sound until the user acts.
 const _flagInsistent = 4;
 
-const _taskAssignAlarmChannelId = 'dashflow_task_assign_alarm_v2';
-const _taskAssignAlarmNotificationId = 73011;
-
-final _taskAssignAlarmChannel = AndroidNotificationChannel(
-  _taskAssignAlarmChannelId,
+const _newTaskNotificationId = 73011;
+final _newTaskVibration = Int64List.fromList([0, 800, 400, 800, 400, 800]);
+final _newTaskChannel = AndroidNotificationChannel(
+  'dashflow_task_assign_alarm_v2',
   'New task alarm',
-  description: 'Continuous ring and vibration when a new task is assigned',
+  description: 'Keeps ringing when a new task is assigned to you',
   importance: Importance.max,
   playSound: true,
-  sound: const RawResourceAndroidNotificationSound('tone_task'),
+  sound: _Tone.task.androidSound,
   enableVibration: true,
-  vibrationPattern: Int64List.fromList([0, 800, 400, 800, 400, 800]),
+  vibrationPattern: _newTaskVibration,
   audioAttributesUsage: AudioAttributesUsage.alarm,
 );
 
@@ -42,49 +42,81 @@ class ArrivalAlert {
   static bool _visible = false;
   static _ArrivalObserver? _observer;
 
-  /// True when the app was opened by a new-task alert, so splash can be short.
-  static bool launchedByAlert = false;
-
-  /// Android side: opens the alert over other apps when the app was closed.
+  /// Rings for as long as the new-task screen is open. Android only.
   static const _native = MethodChannel('dashflow/task_alert');
 
-  // The same new task can arrive twice (push, notification tap, native
-  // launch). Show its full-screen alert only once.
-  static String? _lastCallTaskId;
-  static DateTime? _lastCallAt;
+  // The same new task can arrive twice: as a push and as a notification tap.
+  static String? _lastTaskId;
+  static DateTime? _lastTaskAt;
 
-  /// A new task assigned to this person rings like a call and opens the
-  /// full-screen alert. Comments and other task updates use the small card.
-  static bool _isAssignment(
-    String? tone,
-    String? type,
-    String title,
-    String? taskId,
-  ) {
-    if (tone != 'task' || taskId == null || taskId.isEmpty) return false;
-    if ((type ?? '').toUpperCase() != 'TASK_ASSIGNED') return false;
-    // The backend sends comments with the same type and this title.
-    return title != 'Task update';
+  /// A task that was just assigned to this person rings like a call. The server
+  /// sends comments and due reminders with the same type; comments have their
+  /// own title and reminders have their own [kind].
+  @visibleForTesting
+  static bool isNewTask(Map<String, dynamic> data, String title) =>
+      data['tone'] == 'task' &&
+      '${data['type']}'.toUpperCase() == 'TASK_ASSIGNED' &&
+      '${data['taskId'] ?? ''}'.isNotEmpty &&
+      title == 'New task assigned';
+
+  /// The server confirms one's own check-in and check-out with a push. The app has
+  /// already said so on the spot, so this must not open anything on top of the
+  /// home page. It stays in the list of notifications.
+  @visibleForTesting
+  static bool isOwnAttendance(Map<String, dynamic> data, String title) =>
+      '${data['type']}'.toLowerCase() == 'attendance' &&
+      const {
+        'Check-In Successful',
+        'Late Check-in',
+        'Early Check-in',
+        'Check-Out Successful',
+      }.contains(title);
+
+  static bool get _onAndroid => !kIsWeb && Platform.isAndroid;
+
+  static Future<void> _startRinging() async {
+    if (!_onAndroid) return;
+    try {
+      final ringing = await _native.invokeMethod<bool>('startRinging');
+      // The notification rings too, and only one of them should.
+      if (ringing == true) await _cancelNewTaskNotification();
+    } catch (e) {
+      debugPrint('Could not ring: $e');
+    }
   }
 
-  /// Starts continuous native ringing + vibration on Android while the alert is open.
-  static Future<void> startRinging() async {
-    if (kIsWeb || !Platform.isAndroid) return;
-    try {
-      await _native.invokeMethod('startRinging');
-    } catch (_) {}
-  }
-
-  /// Stops the new-task ringing (sound, vibration, and the notification).
-  static Future<void> stopRinging() async {
-    try {
-      await taskAlarmPlugin.cancel(id: _Tone.task.notificationId);
-      await taskAlarmPlugin.cancel(id: _taskAssignAlarmNotificationId);
-    } catch (_) {}
-    if (kIsWeb || !Platform.isAndroid) return;
+  static Future<void> _stopRinging() async {
+    await _cancelNewTaskNotification();
+    if (!_onAndroid) return;
     try {
       await _native.invokeMethod('stopRinging');
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('Could not stop ringing: $e');
+    }
+  }
+
+  static Future<void> _cancelNewTaskNotification() async {
+    try {
+      await taskAlarmPlugin.cancel(id: _newTaskNotificationId);
+    } catch (e) {
+      debugPrint('Could not remove the new task notification: $e');
+    }
+  }
+
+  /// Android: picks up a new-task alert that native code opened the app with.
+  static Future<void> listenNative() async {
+    if (!_onAndroid) return;
+    _native.setMethodCallHandler((call) async {
+      if (call.method == 'alert' && call.arguments is Map) {
+        presentFromPayload(Map<String, dynamic>.from(call.arguments as Map));
+      }
+    });
+    try {
+      final launch = await _native.invokeMethod<Map>('takeLaunchAlert');
+      if (launch != null) presentFromPayload(Map<String, dynamic>.from(launch));
+    } catch (e) {
+      debugPrint('No native task alert: $e');
+    }
   }
 
   static bool isArrival(RemoteMessage message) {
@@ -109,7 +141,7 @@ class ArrivalAlert {
     for (final tone in _Tone.values) {
       await android?.createNotificationChannel(tone.channel);
     }
-    await android?.createNotificationChannel(_taskAssignAlarmChannel);
+    await android?.createNotificationChannel(_newTaskChannel);
   }
 
   static Future<void> onRemote(RemoteMessage message) async {
@@ -118,15 +150,11 @@ class ArrivalAlert {
       message.notification?.title,
       'New update',
     );
+    if (isOwnAttendance(message.data, title)) return;
     final body = _text(message.data['body'], message.notification?.body, '');
     final tone = _Tone.from(message.data['tone']);
     final taskId = message.data['taskId'];
-    final call = _isAssignment(
-      message.data['tone'],
-      message.data['type'],
-      title,
-      taskId,
-    );
+    final newTask = isNewTask(message.data, title);
 
     final resumed =
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
@@ -136,9 +164,9 @@ class ArrivalAlert {
     final iosAlreadyRang =
         Platform.isIOS && message.notification != null && !resumed;
     if (!iosAlreadyRang) {
-      await _ring(tone, title, body, taskId, call: call);
+      await _ring(tone, title, body, taskId, newTask);
     }
-    await _remember(tone, title, body, taskId, call: call);
+    await _remember(tone, title, body, taskId, newTask);
     await flush();
   }
 
@@ -150,7 +178,7 @@ class ArrivalAlert {
       return;
     }
     final prefs = await SharedPreferences.getInstance();
-    // The push may have been saved by the background isolate; read it fresh.
+    // The background isolate writes this while the app is closed.
     await prefs.reload();
     final raw = prefs.getString(_pendingKey);
     if (raw == null || raw.isEmpty) return;
@@ -163,15 +191,19 @@ class ArrivalAlert {
       return;
     }
     await prefs.remove(_pendingKey);
-    // A new task seen much later is no longer "incoming": show the small card.
-    final at = data['at'] is int ? data['at'] as int : 0;
-    final fresh = DateTime.now().millisecondsSinceEpoch - at < 10 * 60 * 1000;
+    // Seen much later it is not a call any more, just a card.
+    final at = data['at'];
+    final fresh =
+        at is int &&
+        DateTime.now().millisecondsSinceEpoch - at <
+            const Duration(minutes: 10).inMilliseconds;
+    if (data['call'] == true && !fresh) await _cancelNewTaskNotification();
     _showCard(
       tone: _Tone.from(data['tone']?.toString()),
       title: data['title']?.toString() ?? 'New update',
       body: data['body']?.toString() ?? '',
       taskId: data['taskId']?.toString(),
-      call: data['call'] == true && fresh,
+      newTask: data['call'] == true && fresh,
     );
   }
 
@@ -179,113 +211,74 @@ class ArrivalAlert {
   static void presentFromPayload(Map<String, dynamic> payload) {
     final tone = _Tone.from(payload['tone']?.toString());
     final title = payload['title']?.toString() ?? 'New update';
+    if (isOwnAttendance(payload, title)) return;
     final body = payload['body']?.toString() ?? '';
     final taskId = payload['taskId']?.toString();
-    final call =
-        payload['call'] == true ||
-        payload['call'] == 'true' ||
-        _isAssignment(
-          payload['tone']?.toString(),
-          payload['type']?.toString(),
-          title,
-          taskId,
-        );
+    final newTask = '${payload['call']}' == 'true' || isNewTask(payload, title);
     if (!TaskAlarm.navigationReady || navigatorKey.currentState == null) {
-      if (call) launchedByAlert = true;
-      _remember(tone, title, body, taskId, call: call);
+      _remember(tone, title, body, taskId, newTask);
       return;
     }
-    // Shown now, so the saved copy must not pop up a second time later.
+    // Shown now, so the saved copy must not come up a second time.
     SharedPreferences.getInstance().then((prefs) => prefs.remove(_pendingKey));
-    _showCard(tone: tone, title: title, body: body, taskId: taskId, call: call);
-  }
-
-  /// Android: listen for the native "open over other apps" launch, and pick
-  /// up the one that started the app.
-  static Future<void> listenNative() async {
-    if (kIsWeb || !Platform.isAndroid) return;
-    _native.setMethodCallHandler((call) async {
-      if (call.method == 'alert' && call.arguments is Map) {
-        presentFromPayload(Map<String, dynamic>.from(call.arguments as Map));
-      }
-    });
-    try {
-      final launch = await _native.invokeMethod<Map>('takeLaunchAlert');
-      if (launch != null) {
-        presentFromPayload(Map<String, dynamic>.from(launch));
-      }
-    } catch (_) {}
-  }
-
-  /// True when Android lets the alert open over other apps.
-  static Future<bool> canDrawOverlays() async {
-    if (kIsWeb || !Platform.isAndroid) return true;
-    try {
-      return await _native.invokeMethod<bool>('canDrawOverlays') ?? false;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  static Future<void> openOverlaySettings() async {
-    try {
-      await _native.invokeMethod('openOverlaySettings');
-    } catch (_) {}
+    _showCard(
+      tone: tone,
+      title: title,
+      body: body,
+      taskId: taskId,
+      newTask: newTask,
+    );
   }
 
   /// Cold start from a notification tap, before the first frame.
   static Future<void> captureLaunch() async {
     final launch = await taskAlarmPlugin.getNotificationAppLaunchDetails();
     if (launch?.didNotificationLaunchApp != true) return;
-    final raw = launch?.notificationResponse?.payload;
-    if (raw == null || raw.isEmpty) return;
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is Map && decoded['kind'] == 'arrival') {
-        presentFromPayload(Map<String, dynamic>.from(decoded));
-      }
-    } catch (_) {}
+    final response = launch?.notificationResponse;
+    if (response == null) return;
+    // Same handling as a tap while the app is running: arrival cards, task
+    // alarms (including "Mark finished") and everything else. Not awaited,
+    // because finishing a task talks to the server.
+    unawaited(TaskAlarm.onResponse(response));
   }
 
   static Future<void> _ring(
     _Tone tone,
     String title,
     String body,
-    String? taskId, {
-    bool call = false,
-  }) async {
+    String? taskId,
+    bool newTask,
+  ) async {
     await ensureChannels();
     HapticFeedback.heavyImpact();
+    final channel = newTask ? _newTaskChannel : tone.channel;
     await taskAlarmPlugin.show(
-      id: call ? _taskAssignAlarmNotificationId : tone.notificationId,
+      id: newTask ? _newTaskNotificationId : tone.notificationId,
       title: title,
       body: body,
       notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
-          call ? _taskAssignAlarmChannel.id : tone.channel.id,
-          call ? _taskAssignAlarmChannel.name : tone.channel.name,
-          channelDescription: call
-              ? _taskAssignAlarmChannel.description
-              : tone.channel.description,
+          channel.id,
+          channel.name,
+          channelDescription: channel.description,
           importance: Importance.max,
           priority: Priority.max,
-          category: call ? AndroidNotificationCategory.call : tone.category,
+          category: newTask ? AndroidNotificationCategory.call : tone.category,
           fullScreenIntent: true,
-          // A new task rings & vibrates continuously until answered or dismissed.
-          additionalFlags: call ? Int32List.fromList([_flagInsistent]) : null,
-          ongoing: call,
-          autoCancel: !call,
-          audioAttributesUsage: call
+          additionalFlags: newTask
+              ? Int32List.fromList([_flagInsistent])
+              : null,
+          ongoing: newTask,
+          audioAttributesUsage: newTask
               ? AudioAttributesUsage.alarm
               : AudioAttributesUsage.notification,
           visibility: NotificationVisibility.public,
           playSound: true,
           sound: tone.androidSound,
           enableVibration: true,
-          vibrationPattern: call
-              ? Int64List.fromList([0, 800, 400, 800, 400, 800])
-              : tone.vibration,
+          vibrationPattern: channel.vibrationPattern,
           icon: '@mipmap/launcher_icon',
+          autoCancel: true,
           ticker: title,
           styleInformation: BigTextStyleInformation(body),
         ),
@@ -303,7 +296,7 @@ class ArrivalAlert {
         'title': title,
         'body': body,
         'taskId': ?taskId,
-        if (call) 'call': true,
+        if (newTask) 'call': true,
       }),
     );
   }
@@ -312,9 +305,9 @@ class ArrivalAlert {
     _Tone tone,
     String title,
     String body,
-    String? taskId, {
-    bool call = false,
-  }) async {
+    String? taskId,
+    bool newTask,
+  ) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
       _pendingKey,
@@ -323,7 +316,7 @@ class ArrivalAlert {
         'title': title,
         'body': body,
         'taskId': taskId,
-        'call': call,
+        'call': newTask,
         'at': DateTime.now().millisecondsSinceEpoch,
       }),
     );
@@ -334,55 +327,47 @@ class ArrivalAlert {
     required String title,
     required String body,
     String? taskId,
-    bool call = false,
+    bool newTask = false,
   }) {
     final nav = navigatorKey.currentState;
     if (nav == null || _visible) return;
-    if (call && taskId != null) {
-      final seen =
-          _lastCallTaskId == taskId &&
-          _lastCallAt != null &&
-          DateTime.now().difference(_lastCallAt!) < const Duration(minutes: 2);
-      if (seen) return;
-      _lastCallTaskId = taskId;
-      _lastCallAt = DateTime.now();
-    }
-    _visible = true;
-    HapticFeedback.mediumImpact();
-    if (call && taskId != null) {
-      startRinging();
+    if (newTask && taskId != null) {
+      final last = _lastTaskAt;
+      if (_lastTaskId == taskId &&
+          last != null &&
+          DateTime.now().difference(last) < const Duration(minutes: 2)) {
+        _stopRinging();
+        return;
+      }
+      _lastTaskId = taskId;
+      _lastTaskAt = DateTime.now();
+      _visible = true;
+      _startRinging();
       nav
           .push(
-            PageRouteBuilder(
+            MaterialPageRoute<void>(
               fullscreenDialog: true,
-              transitionDuration: const Duration(milliseconds: 260),
-              pageBuilder: (_, _, _) => NewTaskAlertScreen(
-                taskId: taskId,
+              builder: (_) => NewTaskAlertScreen(
                 title: title,
                 body: body,
-                onAnswered: stopRinging,
-              ),
-              transitionsBuilder: (_, animation, _, child) => FadeTransition(
-                opacity: CurvedAnimation(
-                  parent: animation,
-                  curve: Curves.easeOut,
-                ),
-                child: child,
+                onOpen: () => open('task', taskId),
               ),
             ),
           )
           .whenComplete(() {
             _visible = false;
-            stopRinging();
+            _stopRinging();
           });
       return;
     }
+    _visible = true;
+    HapticFeedback.mediumImpact();
     nav
         .push(
           PageRouteBuilder(
             opaque: false,
             barrierDismissible: true,
-            barrierColor: const Color(0x8A1D1C19),
+            barrierColor: AppColors.scrim,
             transitionDuration: const Duration(milliseconds: 280),
             pageBuilder: (_, _, _) => _ArrivalCard(
               tone: tone,
@@ -615,90 +600,63 @@ class _ArrivalCard extends StatelessWidget {
     return SafeArea(
       child: Center(
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
+          padding: const EdgeInsets.symmetric(horizontal: AppSpace.xl),
           child: Material(
             color: AppColors.card,
-            elevation: 12,
-            shadowColor: const Color(0x331D1C19),
-            borderRadius: BorderRadius.circular(22),
+            borderRadius: AppRadius.xl,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(22, 22, 22, 18),
+              padding: const EdgeInsets.all(AppSpace.xl),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
                     children: [
-                      Container(
-                        width: 48,
-                        height: 48,
-                        decoration: BoxDecoration(
-                          color: tone.color.withValues(alpha: 0.12),
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: Icon(tone.icon, color: tone.color, size: 26),
+                      IconTile(
+                        tone.icon,
+                        color: tone.color,
+                        size: AppSize.control,
                       ),
-                      const SizedBox(width: 12),
+                      Gap.m,
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
                               tone.label,
-                              style: TextStyle(
-                                color: tone.color,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 0.3,
-                              ),
+                              style: AppText.label.tint(tone.color),
                             ),
-                            const SizedBox(height: 2),
-                            Text(
-                              title,
-                              maxLines: 3,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: AppColors.foreground,
-                                fontSize: 18,
-                                fontWeight: FontWeight.w700,
-                                height: 1.25,
-                              ),
-                            ),
+                            Text(title, style: AppText.title),
                           ],
                         ),
                       ),
                     ],
                   ),
                   if (body.isNotEmpty) ...[
-                    const SizedBox(height: 14),
+                    Gap.l,
                     Text(
                       body,
-                      maxLines: 8,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: AppColors.mutedForeground,
-                        fontSize: 14.5,
-                        height: 1.45,
-                      ),
+                      style: AppText.body.tint(AppColors.mutedForeground),
                     ),
                   ],
-                  const SizedBox(height: 18),
+                  Gap.xl,
                   Row(
                     children: [
                       Expanded(
-                        child: OutlinedButton(
+                        child: AppButton(
+                          'Dismiss',
+                          kind: AppButtonKind.outline,
                           onPressed: () => Navigator.of(context).pop(),
-                          child: const Text('Dismiss'),
                         ),
                       ),
-                      const SizedBox(width: 10),
+                      Gap.m,
                       Expanded(
-                        child: ElevatedButton(
+                        child: AppButton(
+                          'Open',
                           onPressed: () {
                             Navigator.of(context).pop();
                             ArrivalAlert.open(tone.key, taskId);
                           },
-                          child: const Text('Open'),
                         ),
                       ),
                     ],

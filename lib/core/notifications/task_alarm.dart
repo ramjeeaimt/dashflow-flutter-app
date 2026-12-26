@@ -183,7 +183,9 @@ class TaskAlarm {
 
     Map<String, dynamic>? summary;
     try {
-      summary = await ApiService.fetchTaskAlarm().timeout(const Duration(seconds: 8));
+      summary = await ApiService.fetchTaskAlarm().timeout(
+        const Duration(seconds: 8),
+      );
     } catch (e) {
       debugPrint('Task alarm check failed: $e');
       return;
@@ -259,6 +261,8 @@ class TaskAlarm {
     if (response.actionId == 'finish' && taskId != null && taskId.isNotEmpty) {
       final ok = await _finish(taskId);
       if (ok) {
+        // Stop this alarm even if the server cannot say what is due next.
+        await cancel();
         await pull(presentIfActive: true);
         return;
       }
@@ -279,12 +283,14 @@ class TaskAlarm {
     }
     final title = (summary?['title'] ?? data['title'] ?? 'Task still open')
         .toString();
-    final body = (summary?['body'] ??
-            data['body'] ??
-            'This keeps ringing until you mark it finished.')
-        .toString();
+    final body =
+        (summary?['body'] ??
+                data['body'] ??
+                'This keeps ringing until you mark it finished.')
+            .toString();
     final taskId = (summary?['taskId'] ?? data['taskId'])?.toString();
-    final count = int.tryParse('${summary?['count'] ?? data['count'] ?? 1}') ?? 1;
+    final count =
+        int.tryParse('${summary?['count'] ?? data['count'] ?? 1}') ?? 1;
     final ids = _idList(summary?['taskIds'] ?? data['taskIds']);
     await _present(
       title: title,
@@ -419,6 +425,7 @@ class TaskAlarm {
 
   static Future<void> _openIfRequested() async {
     final prefs = await SharedPreferences.getInstance();
+    await prefs.reload(); // the tap may have been saved by another isolate
     if (prefs.getBool(_openKey) != true) return;
     final taskId = prefs.getString(_openIdKey);
     await prefs.remove(_openKey);
@@ -458,7 +465,10 @@ class TaskAlarm {
 
   static List<String> _idList(dynamic raw) {
     if (raw is List) {
-      return raw.map((item) => item.toString()).where((id) => id.isNotEmpty).toList();
+      return raw
+          .map((item) => item.toString())
+          .where((id) => id.isNotEmpty)
+          .toList();
     }
     return raw
             ?.toString()

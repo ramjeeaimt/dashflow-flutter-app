@@ -22,8 +22,7 @@ const _channel = AndroidNotificationChannel(
   importance: Importance.high,
 );
 
-bool get pushSupported =>
-    !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+bool get pushSupported => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
 
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
@@ -49,9 +48,15 @@ class PushNotifications {
   static Future<void> setup() async {
     if (!pushSupported || _ready) return;
     _ready = true;
+    try {
+      await _setup();
+    } catch (e) {
+      debugPrint('Push setup failed: $e');
+    }
+  }
 
+  static Future<void> _setup() async {
     final messaging = FirebaseMessaging.instance;
-    await messaging.requestPermission(alert: true, badge: true, sound: true);
     // The app draws its own card and plays the matching tone, so iOS must
     // not also present the system banner while the app is open.
     await messaging.setForegroundNotificationPresentationOptions(
@@ -65,9 +70,10 @@ class PushNotifications {
     TaskAlarm.onArrivalTap = ArrivalAlert.presentFromPayload;
     TaskAlarm.watchAppLifecycle();
     ArrivalAlert.watchAppLifecycle();
-    await TaskAlarm.ensureLocal(requestPermissions: true);
+    await TaskAlarm.ensureLocal();
     await ArrivalAlert.ensureChannels();
     await ArrivalAlert.captureLaunch();
+    await ArrivalAlert.listenNative();
     await taskAlarmPlugin
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin
@@ -95,6 +101,21 @@ class PushNotifications {
     messaging.onTokenRefresh.listen((token) {
       syncWithAccount(token: token);
     });
+
+    // Last, because these wait for the user to answer.
+    await messaging.requestPermission(alert: true, badge: true, sound: true);
+    await TaskAlarm.ensureLocal(requestPermissions: true);
+  }
+
+  /// Call once the home screen is on screen. Opens whatever a notification tap
+  /// asked for while the app was still starting.
+  static void onShellReady() {
+    TaskAlarm.markNavigationReady();
+    if (openInboxOnLaunch) {
+      openInboxOnLaunch = false;
+      _openInbox();
+    }
+    ArrivalAlert.flush();
   }
 
   /// Sends this device's FCM token when someone is signed in.
@@ -120,7 +141,10 @@ class PushNotifications {
 
   /// Drops the token on the server before the session is cleared.
   static Future<void> unregister() async {
+    // Nothing may open on top of the login screen.
+    TaskAlarm.navigationReady = false;
     if (!pushSupported) return;
+    await TaskAlarm.cancel();
     try {
       final prefs = await SharedPreferences.getInstance();
       final saved = prefs.getString('fcm_token');
@@ -131,7 +155,6 @@ class PushNotifications {
       // ignore: deprecated_member_use
       await FirebaseMessaging.instance.deleteToken();
       await prefs.remove('fcm_token');
-      await TaskAlarm.cancel();
     } catch (e) {
       debugPrint('Push unregister failed: $e');
     }
@@ -195,6 +218,7 @@ class PushNotifications {
     }
     if (ArrivalAlert.isArrival(message)) {
       ArrivalAlert.presentFromPayload({
+        'type': message.data['type'],
         'tone': message.data['tone'],
         'title': message.data['title'] ?? message.notification?.title,
         'body': message.data['body'] ?? message.notification?.body,
@@ -207,19 +231,17 @@ class PushNotifications {
 
   static void _openTasks(String? taskId) {
     final nav = navigatorKey.currentState;
-    if (nav == null) {
+    if (nav == null || !TaskAlarm.navigationReady) {
       TaskAlarm.openOnLaunch = true;
       TaskAlarm.pendingTaskId = taskId;
       return;
     }
-    nav.push(
-      MaterialPageRoute(builder: (_) => TaskPage(focusTaskId: taskId)),
-    );
+    nav.push(MaterialPageRoute(builder: (_) => TaskPage(focusTaskId: taskId)));
   }
 
   static void _openInbox() {
     final nav = navigatorKey.currentState;
-    if (nav == null) {
+    if (nav == null || !TaskAlarm.navigationReady) {
       openInboxOnLaunch = true;
       return;
     }

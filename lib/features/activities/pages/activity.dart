@@ -1,381 +1,271 @@
 import 'package:flutter/material.dart';
 import 'package:iconsax/iconsax.dart';
+import 'package:intl/intl.dart';
+import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/core/api/user_session.dart';
+import 'package:dashflow/shared/ui/app_ui.dart';
+import 'package:dashflow/shared/utils/attendance_status.dart';
 
+/// The signed-in user's attendance, one day at a time.
 class ActivityPage extends StatefulWidget {
-  const ActivityPage({super.key});
+  /// True while this tab is the visible one.
+  final bool active;
+
+  const ActivityPage({super.key, this.active = true});
 
   @override
   State<ActivityPage> createState() => _ActivityPageState();
 }
 
 class _ActivityPageState extends State<ActivityPage> {
-  final List<DateTime> currentWeek = List.generate(
-    7,
-    (index) => DateTime.now()
-        .subtract(Duration(days: DateTime.now().weekday - 1))
-        .add(Duration(days: index)),
-  );
+  DateTime _selected = DateUtils.dateOnly(DateTime.now());
+  Map<String, Map<String, dynamic>> _byDate = {};
+  bool _loading = false;
+  String? _error;
+  int _request = 0;
 
-  DateTime selectedDate = DateTime.now();
+  @override
+  void initState() {
+    super.initState();
+    if (widget.active) _load();
+  }
 
-  final List<Map<String, dynamic>> dailyActivities = [
-    {
-      "type": "Clock-In",
-      "time": "08:30 AM",
-      "status": "On-time",
-      "workMode": "wfh",
-    },
-    {
-      "type": "Project Meeting",
-      "time": "11:00 AM",
-      "status": "Completed",
-      "workMode": "wfh",
-    },
-    {
-      "type": "Lunch Break",
-      "time": "01:30 PM to 02:30 PM",
-      "status": "Approved",
-      "workMode": "wfh",
-    },
-    {
-      "type": "Clock-Out",
-      "time": "05:00 PM",
-      "status": "Early",
-      "workMode": "wfh",
-    },
-  ];
+  @override
+  void didUpdateWidget(ActivityPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) _load();
+  }
+
+  List<DateTime> get _week {
+    final monday = DateUtils.addDaysToDate(_selected, 1 - _selected.weekday);
+    return List.generate(7, (i) => DateUtils.addDaysToDate(monday, i));
+  }
+
+  static String _key(DateTime date) => DateFormat('yyyy-MM-dd').format(date);
+
+  Future<void> _load() async {
+    final request = ++_request;
+    final week = _week;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final session = await UserSession.load();
+      if (session == null) return;
+      final records = await ApiService.getAttendanceHistory(
+        session.id,
+        startDate: _key(week.first),
+        endDate: _key(week.last),
+      );
+      // A newer request (another week) has taken over.
+      if (!mounted || request != _request) return;
+      setState(() {
+        _byDate = {
+          for (final r in records.whereType<Map>())
+            '${r['date']}'.split('T').first: Map<String, dynamic>.from(r),
+        };
+      });
+    } catch (e) {
+      if (!mounted || request != _request) return;
+      setState(() {
+        _byDate = {};
+        _error = e.toString();
+      });
+    } finally {
+      if (mounted && request == _request) setState(() => _loading = false);
+    }
+  }
+
+  void _select(DateTime date) {
+    final monday = _week.first;
+    setState(() => _selected = DateUtils.dateOnly(date));
+    if (_week.first != monday) _load();
+  }
+
+  Future<void> _pickDate() async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _selected.isAfter(now) ? now : _selected,
+      firstDate: DateTime(2020),
+      lastDate: now,
+    );
+    if (picked != null && mounted) _select(picked);
+  }
+
+  void _shiftWeek(int weeks) {
+    final today = DateUtils.dateOnly(DateTime.now());
+    final target = DateUtils.addDaysToDate(_selected, 7 * weeks);
+    _select(target.isAfter(today) ? today : target);
+  }
 
   @override
   Widget build(BuildContext context) {
+    final record = _byDate[_key(_selected)];
     return Scaffold(
-      backgroundColor: Colors.grey[50],
       appBar: AppBar(
-        elevation: 0,
-        backgroundColor: Colors.white,
-        centerTitle: false,
-        title: const Text(
-          'History & Activity',
-          style: TextStyle(
-            color: Colors.black,
-            fontWeight: FontWeight.bold,
-            fontSize: 24,
+        title: const Text('Activity'),
+        actions: [
+          AppButton(
+            'Pick date',
+            icon: Iconsax.calendar_1,
+            kind: AppButtonKind.soft,
+            small: true,
+            onPressed: _pickDate,
           ),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: AppSpace.tabPage(context),
+          children: [
+            _buildWeek(),
+            SectionHeader(DateFormat('EEEE, d MMMM').format(_selected)),
+            ..._buildDayDetails(record),
+          ],
         ),
       ),
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
-            decoration: const BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.only(
-                bottomLeft: Radius.circular(25),
-                bottomRight: Radius.circular(25),
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black12,
-                  blurRadius: 10,
-                  offset: Offset(0, 4),
-                ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text(
-                      "November 2023",
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: Color(0xFF1F2937),
-                      ),
-                    ),
-                    IconButton(
-                      onPressed: () {},
-                      icon: const Icon(
-                        Icons.calendar_month,
-                        color: Color(0xFF36617E),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 15),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: currentWeek.map((date) {
-                    bool isSelected =
-                        date.day == selectedDate.day &&
-                        date.month == selectedDate.month;
-                    return GestureDetector(
-                      onTap: () {
-                        setState(() {
-                          selectedDate = date;
-                        });
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          vertical: 12,
-                          horizontal: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          color: isSelected
-                              ? const Color(0xFF36617E)
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(15),
-                        ),
-                        child: Column(
-                          children: [
-                            Text(
-                              ["M", "T", "W", "T", "F", "S", "S"][date.weekday -
-                                  1],
-                              style: TextStyle(
-                                color: isSelected
-                                    ? Colors.white70
-                                    : Colors.grey,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              "${date.day}",
-                              style: TextStyle(
-                                fontSize: 16,
-                                color: isSelected ? Colors.white : Colors.black,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.green.shade50,
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: const Text(
-                        "Working Hrs: 8h 30m",
-                        style: TextStyle(
-                          color: Colors.green,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    _buildWorkModeSummaryBadge(),
-                  ],
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(height: 20),
-          Expanded(
-            child: ListView(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              children: [
-                const Text(
-                  "Activity Log",
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 18,
-                    color: Color(0xFF1F2937),
-                  ),
-                ),
-                const SizedBox(height: 16),
-
-                ...dailyActivities.map(
-                  (activity) => _buildActivityCard(
-                    type: activity['type'],
-                    time: activity['time'],
-                    status: activity['status'],
-                    workMode: activity['workMode'] ?? 'office',
-                  ),
-                ),
-                const SizedBox(height: 80),
-              ],
-            ),
-          ),
-        ],
-      ),
     );
   }
 
-  Widget _buildWorkModeSummaryBadge() {
-    final wfhCount = dailyActivities
-        .where((a) => a['workMode'] == 'wfh')
-        .length;
-    final isWFH = wfhCount > dailyActivities.length / 2;
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      decoration: BoxDecoration(
-        color: isWFH ? Colors.teal.shade50 : Colors.blue.shade50,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            isWFH ? Icons.home_work_rounded : Icons.business_rounded,
-            size: 14,
-            color: isWFH ? Colors.teal : Colors.blue,
-          ),
-          const SizedBox(width: 4),
-          Text(
-            isWFH ? "Work From Home" : "Office",
-            style: TextStyle(
-              color: isWFH ? Colors.teal : Colors.blue,
-              fontWeight: FontWeight.bold,
-              fontSize: 12,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildActivityCard({
-    required String type,
-    required String time,
-    required String status,
-    required String workMode,
-  }) {
-    final bool isClockIn =
-        type.toLowerCase().contains("in") ||
-        type.toLowerCase().contains("meeting");
-    final IconData icon = type.contains("Meeting")
-        ? Iconsax.video
-        : (type.contains("Lunch")
-              ? Iconsax.cup
-              : (isClockIn ? Iconsax.login : Iconsax.logout));
-    final Color iconColor = type.contains("Lunch")
-        ? Colors.orange
-        : (isClockIn ? const Color(0xFF36617E) : Colors.pink);
-
-    final bool isWFH = workMode == 'wfh';
-    final Color wfhColor = isWFH ? Colors.teal : Colors.blue;
-    final IconData wfhIcon = isWFH
-        ? Icons.home_work_rounded
-        : Icons.business_rounded;
-    final String wfhLabel = isWFH ? "Work From Home" : "Office";
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.04),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
+  Widget _buildWeek() {
+    final sunday = _week.last;
+    final canGoOn = sunday.isBefore(DateUtils.dateOnly(DateTime.now()));
+    return AppCard(
+      padding: const EdgeInsets.all(AppSpace.s),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: iconColor.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(icon, color: iconColor, size: 24),
+              IconButton(
+                tooltip: 'Previous week',
+                onPressed: () => _shiftWeek(-1),
+                icon: const Icon(Icons.chevron_left_rounded),
               ),
-              const SizedBox(width: 16),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      type,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 16,
-                        color: Color(0xFF1F2937),
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      time,
-                      style: TextStyle(
-                        color: Colors.grey.shade600,
-                        fontSize: 14,
-                      ),
-                    ),
-                  ],
+                child: Text(
+                  DateFormat('MMMM yyyy').format(_selected),
+                  textAlign: TextAlign.center,
+                  style: AppText.section,
                 ),
               ),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 4,
-                ),
-                decoration: BoxDecoration(
-                  border: Border.all(color: Colors.grey.shade300),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Text(
-                  status,
-                  style: TextStyle(
-                    color: Colors.grey.shade600,
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
+              IconButton(
+                tooltip: 'Next week',
+                onPressed: canGoOn ? () => _shiftWeek(1) : null,
+                icon: const Icon(Icons.chevron_right_rounded),
               ),
             ],
           ),
-
-          const SizedBox(height: 10),
-          const Divider(height: 1, color: Color(0xFFF3F4F6)),
-          const SizedBox(height: 10),
-
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: wfhColor.withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: wfhColor.withValues(alpha: 0.2)),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(wfhIcon, size: 13, color: wfhColor),
-                const SizedBox(width: 5),
-                Text(
-                  wfhLabel,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: wfhColor,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ],
-            ),
+          Row(
+            children: [
+              for (final date in _week) Expanded(child: _buildDay(date)),
+            ],
           ),
         ],
       ),
     );
+  }
+
+  Widget _buildDay(DateTime date) {
+    final selected = DateUtils.isSameDay(date, _selected);
+    final future = date.isAfter(DateTime.now());
+    final record = _byDate[_key(date)];
+    return DayCell(
+      name: DateFormat('E').format(date),
+      day: date.day,
+      status: record == null ? null : AttendanceStatus.color(record['status']),
+      selected: selected,
+      enabled: !future,
+      onTap: future ? null : () => _select(date),
+    );
+  }
+
+  List<Widget> _buildDayDetails(Map<String, dynamic>? record) {
+    if (_loading) {
+      return const [Center(child: AppLoader())];
+    }
+    if (_error != null) return [EmptyState.error(_error!, onRetry: _load)];
+    if (record == null) {
+      return const [
+        EmptyState(
+          icon: Iconsax.calendar_remove,
+          title: 'No activity on this day',
+        ),
+      ];
+    }
+
+    final entries = <Widget>[];
+    void add(
+      String title,
+      dynamic time,
+      IconData icon,
+      Color color, [
+      String? note,
+    ]) {
+      final at = AttendanceStatus.parseTime(record['date'], time);
+      if (at == null) return;
+      entries.add(
+        AppRow(
+          leading: IconTile(icon, color: color),
+          title: title,
+          subtitle: note?.trim(),
+          trailing: Text(
+            DateFormat('hh:mm a').format(at),
+            style: AppText.strong.copyWith(fontFeatures: AppText.digits),
+          ),
+        ),
+      );
+    }
+
+    add(
+      'Checked in',
+      record['checkInTime'],
+      Iconsax.login,
+      AppColors.success,
+      record['location']?.toString(),
+    );
+    final outings = record['outings'];
+    if (outings is List) {
+      for (final o in outings.whereType<Map>()) {
+        add(
+          'Went out',
+          o['outTime'],
+          Iconsax.export_1,
+          AppColors.warning,
+          o['reason']?.toString(),
+        );
+        add('Came back', o['inTime'], Iconsax.import_1, AppColors.info);
+      }
+    }
+    add(
+      'Checked out',
+      record['checkOutTime'],
+      Iconsax.logout,
+      AppColors.primary,
+    );
+
+    final hours = AttendanceStatus.duration(
+      AttendanceStatus.parseTime(record['date'], record['checkInTime']),
+      AttendanceStatus.parseTime(record['date'], record['checkOutTime']),
+    );
+    return [
+      AppGroup(
+        children: [
+          AppRow(
+            title: entries.isEmpty || hours == '--'
+                ? 'Status'
+                : 'Worked $hours',
+            trailing: Pill(
+              AttendanceStatus.label(record['status']),
+              AttendanceStatus.color(record['status']),
+            ),
+          ),
+          ...entries,
+        ],
+      ),
+    ];
   }
 }

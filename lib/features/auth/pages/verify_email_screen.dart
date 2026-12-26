@@ -1,9 +1,17 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/features/auth/widgets/auth_page.dart';
+import 'package:dashflow/shared/ui/app_ui.dart';
 import 'reset_password_screen.dart';
 
 class VerifyEmailScreen extends StatefulWidget {
-  const VerifyEmailScreen({super.key});
+  /// Where the code was sent.
+  final String email;
+
+  const VerifyEmailScreen({super.key, required this.email});
 
   @override
   State<VerifyEmailScreen> createState() => _VerifyEmailScreenState();
@@ -12,11 +20,72 @@ class VerifyEmailScreen extends StatefulWidget {
 class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
   // Creating focus nodes and controllers for 6 boxes
   final List<FocusNode> _focusNodes = List.generate(6, (index) => FocusNode());
-  final List<TextEditingController> _controllers =
-      List.generate(6, (index) => TextEditingController());
+  final List<TextEditingController> _controllers = List.generate(
+    6,
+    (index) => TextEditingController(),
+  );
+
+  // The server sends a new code each time, so keep people from asking for
+  // several at once and then typing an old one.
+  static const _resendWait = 30;
+  int _resendIn = _resendWait;
+  bool _resending = false;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _startCountdown();
+  }
+
+  void _startCountdown() {
+    _timer?.cancel();
+    setState(() => _resendIn = _resendWait);
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted || _resendIn <= 1) timer.cancel();
+      if (mounted) setState(() => _resendIn--);
+    });
+  }
+
+  Future<void> _resend() async {
+    setState(() => _resending = true);
+    try {
+      await ApiService.sendPasswordOtp(widget.email);
+      for (final controller in _controllers) {
+        controller.clear();
+      }
+      _showMessage('A new code was sent to ${widget.email}.');
+      if (mounted) _startCountdown();
+    } catch (e) {
+      _showMessage(e.toString(), isError: true);
+    } finally {
+      if (mounted) setState(() => _resending = false);
+    }
+  }
+
+  void _continue() {
+    final code = _controllers.map((c) => c.text).join();
+    if (code.length != 6) {
+      _showMessage('Please enter all 6 digits of the code.', isError: true);
+      return;
+    }
+    // The server checks the code together with the new password. This page
+    // stays below, so a wrong code can be corrected by going back.
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ResetPasswordScreen(email: widget.email, otp: code),
+      ),
+    );
+  }
+
+  void _showMessage(String message, {bool isError = false}) {
+    if (mounted) showMessage(context, message, error: isError);
+  }
 
   @override
   void dispose() {
+    _timer?.cancel();
     for (var node in _focusNodes) {
       node.dispose();
     }
@@ -41,157 +110,48 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.white,
-      appBar: AppBar(
-        backgroundColor: Colors.white,
-        elevation: 0,
-        centerTitle: true,
-        title: const Text(
-          "DashFlow CRM",
-          style: TextStyle(
-            color: Colors.black,
-            fontSize: 18,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        leading: const SizedBox.shrink(), // No back button on this screen in UI ref, but we could add one
-      ),
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              const SizedBox(height: 40),
-              Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: Theme.of(context).primaryColor.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Icon(
-                  Icons.mail_outline,
-                  size: 32,
-                  color: Theme.of(context).primaryColor,
-                ),
-              ),
-              const SizedBox(height: 24),
-              const Text(
-                "Verify Your Email to Begin Your\nProfile or Access Your Account",
+  Widget build(BuildContext context) => AuthPage(
+    title: 'Enter the code',
+    subtitle: 'Sent to ${widget.email}. It works for 5 minutes.',
+    children: [
+      Row(
+        children: [
+          for (var i = 0; i < 6; i++) ...[
+            if (i > 0) Gap.s,
+            Expanded(
+              child: TextField(
+                controller: _controllers[i],
+                focusNode: _focusNodes[i],
+                autofocus: i == 0,
+                keyboardType: TextInputType.number,
                 textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.black87,
-                  height: 1.3,
+                style: AppText.number,
+                inputFormatters: [
+                  LengthLimitingTextInputFormatter(1),
+                  FilteringTextInputFormatter.digitsOnly,
+                ],
+                onChanged: (value) => _onChanged(value, i),
+                decoration: const InputDecoration(
+                  contentPadding: EdgeInsets.symmetric(vertical: AppSpace.m),
                 ),
               ),
-              const SizedBox(height: 12),
-              const Text(
-                "Enter the 6-digit verification code",
-                style: TextStyle(
-                  color: Colors.black38,
-                  fontSize: 14,
-                ),
-              ),
-              const SizedBox(height: 40),
-              // OTP Boxes
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: List.generate(6, (index) {
-                  return SizedBox(
-                    width: 45,
-                    height: 55,
-                    child: TextField(
-                      controller: _controllers[index],
-                      focusNode: _focusNodes[index],
-                      keyboardType: TextInputType.number,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
-                      ),
-                      inputFormatters: [
-                        LengthLimitingTextInputFormatter(1),
-                        FilteringTextInputFormatter.digitsOnly,
-                      ],
-                      onChanged: (value) => _onChanged(value, index),
-                      decoration: InputDecoration(
-                        filled: true,
-                        fillColor: Colors.grey.shade50,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(8),
-                          borderSide: BorderSide.none,
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(8),
-                          borderSide: BorderSide(
-                            color: Theme.of(context).primaryColor,
-                            width: 1.5,
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                }),
-              ),
-              const SizedBox(height: 40),
-              SizedBox(
-                width: double.infinity,
-                height: 54,
-                child: ElevatedButton(
-                  onPressed: () {
-                    // Navigate to reset password screen
-                    Navigator.pushReplacement(
-                      context,
-                      MaterialPageRoute(
-                        builder: (context) => const ResetPasswordScreen(),
-                      ),
-                    );
-                  },
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Theme.of(context).primaryColor,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    elevation: 0,
-                  ),
-                  child: const Text(
-                    "Continue",
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 30),
-              RichText(
-                text: TextSpan(
-                  text: "Didn't you receive any code? ",
-                  style: const TextStyle(
-                    color: Colors.black54,
-                    fontSize: 14,
-                  ),
-                  children: [
-                    TextSpan(
-                      text: "Resend Code",
-                      style: TextStyle(
-                        color: Colors.black87,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 14,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
+            ),
+          ],
+        ],
+      ),
+      Gap.l,
+      AppButton('Continue', onPressed: _continue),
+      Gap.s,
+      TextButton(
+        onPressed: _resendIn > 0 || _resending ? null : _resend,
+        child: Text(
+          _resending
+              ? 'Sending...'
+              : _resendIn > 0
+              ? 'Send a new code in ${_resendIn}s'
+              : 'Send a new code',
         ),
       ),
-    );
-  }
+    ],
+  );
 }

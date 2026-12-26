@@ -1,14 +1,16 @@
-import 'package:flutter/material.dart';
-import 'dart:convert';
+import 'dart:async';
+
+import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/core/api/user_session.dart';
+import 'package:dashflow/core/app_version.dart';
+import 'package:dashflow/core/notifications/push_notifications.dart';
 import 'package:dashflow/features/auth/pages/account_activate_screen.dart';
 import 'package:dashflow/features/auth/pages/forgot_password_screen.dart';
-import 'package:dashflow/core/api/api_service.dart';
-import 'package:dashflow/core/notifications/arrival_alert.dart';
-import 'package:dashflow/core/notifications/push_notifications.dart';
-import 'package:dashflow/core/notifications/task_alarm.dart';
+import 'package:dashflow/features/auth/widgets/auth_page.dart';
 import 'package:dashflow/shared/components/bottom_bar.dart';
-import 'package:dashflow/features/admin/shared/admin_bottom_bar.dart';
-import 'package:dashflow/features/admin/users/models/user_model.dart';
+import 'package:dashflow/shared/ui/app_ui.dart';
+import 'package:flutter/material.dart';
+
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 
@@ -17,245 +19,95 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  final TextEditingController _emailController = TextEditingController();
-  final TextEditingController _passwordController = TextEditingController();
-
-  bool _isLoading = false;
-  bool _obscurePassword = true;
+  final _email = TextEditingController();
+  final _password = TextEditingController();
+  bool _busy = false;
 
   @override
   void dispose() {
-    _emailController.dispose();
-    _passwordController.dispose();
+    _email.dispose();
+    _password.dispose();
     super.dispose();
   }
 
+  Future<void> _login() async {
+    if (_busy) return;
+    final email = _email.text.trim();
+    final password = _password.text;
+    if (email.isEmpty || password.isEmpty) {
+      showMessage(
+        context,
+        'Please enter your email and password.',
+        error: true,
+      );
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await ApiService.login(email, password);
+      final session = await UserSession.load();
+      if (!mounted) return;
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (_) => homeFor(session)),
+      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        PushNotifications.onShellReady();
+        unawaited(PushNotifications.syncWithAccount());
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      showMessage(context, e.toString(), error: true);
+    }
+  }
+
+  void _open(Widget page) =>
+      Navigator.push(context, MaterialPageRoute(builder: (_) => page));
+
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
-      body: SingleChildScrollView(
-        child: Column(
-          children: [
-            const SizedBox(height: 80),
-            // Logo
-            Center(
-              child: Column(
-                children: [
-                  Image.asset('assets/images/logo.png', height: 70),
-                  const SizedBox(height: 10),
-                  const Text(
-                    'Dashflow',
-                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 50),
-
-            // White Card Container
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
-              decoration: const BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.vertical(top: Radius.circular(30)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Text(
-                    'Email',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: _emailController,
-                    decoration: InputDecoration(
-                      hintText: 'Email address',
-                      filled: true,
-                      fillColor: Colors.grey.shade200,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  const Text(
-                    'Password',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: _passwordController,
-                    obscureText: _obscurePassword,
-                    decoration: InputDecoration(
-                      hintText: 'Password',
-                      filled: true,
-                      fillColor: Colors.grey.shade200,
-                      suffixIcon: IconButton(
-                        icon: Icon(
-                          _obscurePassword
-                              ? Icons.visibility_off
-                              : Icons.visibility,
-                        ),
-                        onPressed: () {
-                          setState(() {
-                            _obscurePassword = !_obscurePassword;
-                          });
-                        },
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton(
-                      onPressed: () {
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (context) => const ForgotPasswordScreen(),
-                          ),
-                        );
-                      },
-                      child: const Text(
-                        'Forgot password?',
-                        style: TextStyle(color: Colors.black54),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  ElevatedButton(
-                    onPressed: _isLoading
-                        ? null
-                        : () async {
-                            final email = _emailController.text;
-                            final password = _passwordController.text;
-
-                            if (email.isEmpty || password.isEmpty) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text(
-                                    'Please enter email and password',
-                                  ),
-                                ),
-                              );
-                              return;
-                            }
-
-                            setState(() {
-                              _isLoading = true;
-                            });
-
-                            try {
-                              final data = await ApiService.login(email, password);
-                              await PushNotifications.syncWithAccount();
-                              if (context.mounted) {
-                                String role = 'employee';
-                                if (data['user'] != null) {
-                                  role = UserModel.fromJson(data['user']).role.toLowerCase();
-                                }
-
-                                if (role == 'admin') {
-                                  Navigator.pushReplacement(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (context) => const AdminBottomBarWidget(),
-                                    ),
-                                  );
-                                } else {
-                                  Navigator.pushReplacement(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (context) => const BottomBarWidget(),
-                                    ),
-                                  );
-                                }
-                                WidgetsBinding.instance.addPostFrameCallback((_) {
-                                  TaskAlarm.markNavigationReady();
-                                  ArrivalAlert.flush();
-                                });
-                              }
-                            } catch (e) {
-                              if (context.mounted) {
-                                setState(() {
-                                  _isLoading = false;
-                                });
-                                String errorMessage = e.toString().replaceAll(
-                                  'Exception: ',
-                                  '',
-                                );
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(content: Text(errorMessage)),
-                                );
-                              }
-                            }
-                          },
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Theme.of(context).primaryColor,
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                    child: _isLoading
-                        ? const SizedBox(
-                            height: 20,
-                            width: 20,
-                            child: CircularProgressIndicator(
-                              color: Colors.white,
-                              strokeWidth: 2,
-                            ),
-                          )
-                        : const Text(
-                            'Login',
-                            style: TextStyle(fontSize: 16, color: Colors.white),
-                          ),
-                  ),
-                  const SizedBox(height: 20),
-                  const Center(
-                    child: Text(
-                      "Don’t have an account?",
-                      style: TextStyle(color: Colors.black38),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  OutlinedButton(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => ActivateAccountPage(),
-                        ),
-                      );
-                    },
-                    style: OutlinedButton.styleFrom(
-                      side: BorderSide(color: Theme.of(context).primaryColor),
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                    ),
-                    child: Text(
-                      'Activate Now',
-                      style: TextStyle(color: Theme.of(context).primaryColor),
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  const Center(
-                    child: Text(
-                      'App ver 1.0',
-                      style: TextStyle(color: Colors.black45),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
+  Widget build(BuildContext context) => AuthPage(
+    showLogo: true,
+    title: 'Sign in to Dashflow',
+    subtitle: 'Use the email your company added you with.',
+    children: [
+      const FieldLabel('Email'),
+      TextField(
+        controller: _email,
+        keyboardType: TextInputType.emailAddress,
+        textInputAction: TextInputAction.next,
+        autocorrect: false,
+        decoration: const InputDecoration(hintText: 'name@company.com'),
+      ),
+      Gap.m,
+      const FieldLabel('Password'),
+      PasswordField(
+        controller: _password,
+        hint: 'Password',
+        action: TextInputAction.done,
+        onSubmitted: _login,
+      ),
+      Align(
+        alignment: Alignment.centerRight,
+        child: TextButton(
+          onPressed: () => _open(const ForgotPasswordScreen()),
+          child: const Text('Forgot password?'),
         ),
       ),
-    );
-  }
+      Gap.xs,
+      AppButton('Sign in', busy: _busy, onPressed: _login),
+      Gap.m,
+      AppButton(
+        'First time here? Activate account',
+        kind: AppButtonKind.outline,
+        onPressed: () => _open(const ActivateAccountPage()),
+      ),
+      Gap.xl,
+      const Text(
+        'Version $appVersion',
+        textAlign: TextAlign.center,
+        style: AppText.caption,
+      ),
+    ],
+  );
 }

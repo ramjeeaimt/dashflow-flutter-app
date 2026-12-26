@@ -1,159 +1,60 @@
+import 'package:dashflow/shared/ui/app_ui.dart';
 import 'package:flutter/material.dart';
-import 'package:dashflow/features/activities/pages/location_page.dart';
 import 'package:geolocator/geolocator.dart';
 
-class LocationPopup extends StatefulWidget {
-  final VoidCallback onClose;
-  final Function(Position position)? onPermissionGranted;
-  final bool isCheckIn;
-  final String? employeeId;
-  final String? attendanceId;
-
-  const LocationPopup({
-    super.key,
-    required this.onClose,
-    this.onPermissionGranted,
-    required this.isCheckIn,
-    this.employeeId,
-    this.attendanceId,
-  });
+/// Explains why location is needed before the system asks for it. Closes with
+/// `true` when attendance can go on.
+class LocationPermissionSheet extends StatefulWidget {
+  const LocationPermissionSheet({super.key});
 
   @override
-  State<LocationPopup> createState() => _LocationPopupState();
+  State<LocationPermissionSheet> createState() =>
+      _LocationPermissionSheetState();
 }
 
-class _LocationPopupState extends State<LocationPopup> {
-  Future<void> _requestLocation() async {
-    bool serviceEnabled;
-    LocationPermission permission;
+class _LocationPermissionSheetState extends State<LocationPermissionSheet> {
+  bool _busy = false;
+  String? _error;
 
-    serviceEnabled = await Geolocator.isLocationServiceEnabled();
-    if (!serviceEnabled) {
-      await Geolocator.openLocationSettings();
-      return;
-    }
-
-    permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
+  Future<void> _ask() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      var permission = await Geolocator.checkPermission();
       if (permission == LocationPermission.denied) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text("Location permission denied")),
-          );
-        }
+        permission = await Geolocator.requestPermission();
+      }
+      if (!mounted) return;
+      if (permission == LocationPermission.denied) {
+        setState(
+          () => _error = 'Attendance cannot be marked without location.',
+        );
         return;
       }
-    }
-
-    if (permission == LocationPermission.deniedForever) {
+      // The next page finds the position. It also explains what to do when
+      // location is switched off or blocked in the settings.
+      Navigator.pop(context, true);
+    } catch (e) {
+      debugPrint('Location permission failed: $e');
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              "Location permission permanently denied. Enable in settings.",
-            ),
-          ),
+        setState(
+          () => _error = 'Could not ask for location. Please try again.',
         );
       }
-      return;
-    }
-
-    // Permission granted
-    Position position = await Geolocator.getCurrentPosition();
-
-    if (!mounted) return;
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          "Location Enabled: ${position.latitude}, ${position.longitude}",
-        ),
-      ),
-    );
-
-    widget.onPermissionGranted?.call(position);
-
-    if (mounted) {
-      await Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => LocationConfirmPage(
-            isCheckIn: widget.isCheckIn,
-            employeeId: widget.employeeId,
-            attendanceId: widget.attendanceId,
-          ),
-        ),
-      );
-
-      widget.onClose(); // Hide popup and refresh dashboard after returning
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: Container(
-        width: MediaQuery.of(context).size.width * 0.85,
-        padding: const EdgeInsets.all(24),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(16),
-          boxShadow: const [
-            BoxShadow(
-              color: Colors.black26,
-              blurRadius: 8,
-              offset: Offset(0, 4),
-            ),
-          ],
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Align(
-              alignment: Alignment.topRight,
-              child: InkWell(
-                onTap: widget.onClose,
-                child: const Icon(Icons.close, color: Colors.black54),
-              ),
-            ),
-            const SizedBox(height: 10),
-            Image.network(
-              'https://cdn-icons-png.flaticon.com/512/854/854878.png',
-              height: 120,
-            ),
-            const SizedBox(height: 20),
-            const Text(
-              "Enable Location for Seamless Attendance",
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                color: Colors.black,
-              ),
-            ),
-            const SizedBox(height: 25),
-            ElevatedButton(
-              onPressed: _requestLocation,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.orange,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                minimumSize: const Size(double.infinity, 50),
-              ),
-              child: const Text(
-                "Turn On Location",
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => AppSheet(
+    title: 'Location is needed',
+    subtitle: 'It confirms where you check in and check out.',
+    children: [
+      if (_error != null) ...[InlineNote(_error!), Gap.m],
+      AppButton('Allow location', busy: _busy, onPressed: _ask),
+    ],
+  );
 }

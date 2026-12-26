@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import '../../theme/app_colors.dart';
 import '../models/document_model.dart';
+
 // Note: We avoid relying on 'intl' to ensure it works without additional dependencies
 // However, in a full project you might use DateFormat('MMM dd, yyyy').format(...)
 
@@ -17,50 +19,26 @@ class DocumentCard extends StatelessWidget {
 
   String _formatDate(DateTime date) {
     const months = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
     ];
     return '${months[date.month - 1]} ${date.day.toString().padLeft(2, '0')}, ${date.year}';
   }
 
-  IconData _getFileIcon(String fileType) {
-    switch (fileType.toLowerCase()) {
-      case 'pdf':
-        return Icons.picture_as_pdf;
-      case 'xlsx':
-      case 'xls':
-      case 'csv':
-        return Icons.table_chart;
-      case 'docx':
-      case 'doc':
-        return Icons.description;
-      case 'jpg':
-      case 'png':
-      case 'jpeg':
-        return Icons.image;
-      default:
-        return Icons.insert_drive_file;
-    }
-  }
-
-  Color _getIconColor(String fileType) {
-    switch (fileType.toLowerCase()) {
-      case 'pdf':
-        return Colors.red.shade400;
-      case 'xlsx':
-      case 'xls':
-      case 'csv':
-        return Colors.green.shade500;
-      case 'docx':
-      case 'doc':
-        return Colors.blue.shade600;
-      case 'jpg':
-      case 'png':
-      case 'jpeg':
-        return Colors.orange.shade500;
-      default:
-        return Colors.grey.shade600;
-    }
-  }
+  // The server sends no file type or size, only what kind of document it is.
+  IconData get _icon => document.category == DocumentModel.policies
+      ? Icons.policy_outlined
+      : Icons.description_outlined;
 
   @override
   Widget build(BuildContext context) {
@@ -80,14 +58,10 @@ class DocumentCard extends StatelessWidget {
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: _getIconColor(document.fileType).withValues(alpha: 0.1),
+                color: AppColors.primary.withValues(alpha: 0.1),
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: Icon(
-                _getFileIcon(document.fileType),
-                color: _getIconColor(document.fileType),
-                size: 30,
-              ),
+              child: Icon(_icon, color: AppColors.primary, size: 30),
             ),
             const SizedBox(width: 16),
             Expanded(
@@ -107,18 +81,34 @@ class DocumentCard extends StatelessWidget {
                   const SizedBox(height: 8),
                   Row(
                     children: [
-                      Icon(Icons.calendar_today_outlined, size: 14, color: Colors.grey.shade600),
+                      Icon(
+                        Icons.calendar_today_outlined,
+                        size: 14,
+                        color: Colors.grey.shade600,
+                      ),
                       const SizedBox(width: 4),
                       Text(
-                        _formatDate(document.uploadDate),
-                        style: TextStyle(color: Colors.grey.shade600, fontSize: 13),
+                        document.date == null
+                            ? 'No date'
+                            : _formatDate(document.date!),
+                        style: TextStyle(
+                          color: Colors.grey.shade600,
+                          fontSize: 13,
+                        ),
                       ),
                       const SizedBox(width: 16),
-                      Icon(Icons.sd_storage_outlined, size: 14, color: Colors.grey.shade600),
+                      Icon(
+                        Icons.folder_outlined,
+                        size: 14,
+                        color: Colors.grey.shade600,
+                      ),
                       const SizedBox(width: 4),
                       Text(
-                        document.size,
-                        style: TextStyle(color: Colors.grey.shade600, fontSize: 13),
+                        document.category,
+                        style: TextStyle(
+                          color: Colors.grey.shade600,
+                          fontSize: 13,
+                        ),
                       ),
                     ],
                   ),
@@ -128,7 +118,9 @@ class DocumentCard extends StatelessWidget {
             PopupMenuButton<String>(
               icon: Icon(Icons.more_vert, color: Colors.grey.shade600),
               offset: const Offset(0, 40),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
               onSelected: (value) {
                 if (value == 'view') onView();
                 if (value == 'download') onDownload();
@@ -138,7 +130,11 @@ class DocumentCard extends StatelessWidget {
                   value: 'view',
                   child: Row(
                     children: [
-                      Icon(Icons.visibility_outlined, size: 20, color: Colors.black87),
+                      Icon(
+                        Icons.visibility_outlined,
+                        size: 20,
+                        color: Colors.black87,
+                      ),
                       SizedBox(width: 12),
                       Text('View'),
                     ],
@@ -148,7 +144,11 @@ class DocumentCard extends StatelessWidget {
                   value: 'download',
                   child: Row(
                     children: [
-                      Icon(Icons.download_outlined, size: 20, color: Colors.black87),
+                      Icon(
+                        Icons.download_outlined,
+                        size: 20,
+                        color: Colors.black87,
+                      ),
                       SizedBox(width: 12),
                       Text('Download'),
                     ],

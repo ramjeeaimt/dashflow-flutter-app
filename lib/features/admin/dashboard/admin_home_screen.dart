@@ -1,26 +1,45 @@
-import 'dart:convert';
+import 'package:dashflow/core/api/api_service.dart';
+import 'package:dashflow/core/api/user_session.dart';
+import 'package:dashflow/features/admin/settings/admin_access_control_screen.dart';
+import 'package:dashflow/features/dashboard/pages/homepage.dart';
+import 'package:dashflow/features/dashboard/widgets/home_page_frame.dart';
+import 'package:dashflow/features/employees/pages/add_employee_sheet.dart';
+import 'package:dashflow/features/requests/request_list.dart';
+import 'package:dashflow/features/requests/request_sheet.dart';
+import 'package:dashflow/features/requests/staff_request.dart';
+import 'package:dashflow/features/task/task_page.dart';
+import 'package:dashflow/shared/ui/app_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:iconsax/iconsax.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:dashflow/company/widgets/notif_badge.dart';
-import 'package:dashflow/features/admin/services/admin_api_service.dart';
-import 'package:dashflow/features/admin/settings/admin_access_control_screen.dart';
+import 'package:intl/intl.dart';
 
+/// How the team is doing today, and what waits for the admin.
 class AdminHomeScreen extends StatefulWidget {
-  const AdminHomeScreen({super.key});
+  final VoidCallback onOpenTeam;
+  final VoidCallback onOpenRequests;
+  final VoidCallback onOpenAttendance;
+  const AdminHomeScreen({
+    super.key,
+    required this.onOpenTeam,
+    required this.onOpenRequests,
+    required this.onOpenAttendance,
+  });
 
   @override
   State<AdminHomeScreen> createState() => _AdminHomeScreenState();
 }
 
 class _AdminHomeScreenState extends State<AdminHomeScreen> {
-  String _adminName = 'Admin';
-  int _totalEmployees = 0;
-  int _pendingLeaves = 0;
-  int _pendingWfh = 0;
-  int _presentToday = 0;
+  String _userName = '';
   bool _loading = true;
-  List<Map<String, dynamic>> _recentLeaves = [];
+  String? _error;
+
+  // Null while a number is not known.
+  int? _team;
+  int? _present;
+  int? _onLeave;
+  List<StaffRequest>? _leaves;
+  List<StaffRequest>? _fromHome;
 
   @override
   void initState() {
@@ -29,512 +48,196 @@ class _AdminHomeScreenState extends State<AdminHomeScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _loading = true);
-    await _loadAdminName();
-    await Future.wait([_loadEmployees(), _loadLeaves(), _loadAttendance(), _loadWfh()]);
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final session = await UserSession.load();
+    if (session == null || !mounted) return;
+    setState(() => _userName = session.name);
+
+    // One failed number must not take the others off the screen.
+    Future<void> part<T>(Future<T> request, void Function(T) show) async {
+      try {
+        final data = await request;
+        if (mounted) setState(() => show(data));
+      } catch (e) {
+        if (mounted) setState(() => _error = e.toString());
+      }
+    }
+
+    List<StaffRequest> pending(List<dynamic> data, {required bool leave}) =>
+        StaffRequest.parse(
+          data,
+          leave: leave,
+        ).where((r) => r.status == RequestStatus.pending).toList();
+    final company = session.companyId;
+    final today = DateFormat('yyyy-MM-dd').format(DateTime.now());
+
+    await Future.wait([
+      part(ApiService.getEmployees(), (list) => _team = list.length),
+      part(ApiService.getTeamAttendance(company, today), (records) {
+        final day = records.whereType<Map>();
+        _present = day.where((r) => r['checkInTime'] != null).length;
+        _onLeave = day.where((r) => '${r['status']}' == 'leave').length;
+      }),
+      part(
+        ApiService.getTeamLeaves(),
+        (list) => _leaves = pending(list, leave: true),
+      ),
+      part(
+        ApiService.getTeamWorkFromHomeRequests(company),
+        (list) => _fromHome = pending(list, leave: false),
+      ),
+    ]);
     if (mounted) setState(() => _loading = false);
   }
 
-  Future<void> _loadAdminName() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final userStr = prefs.getString('user');
-      if (userStr != null) {
-        final user = jsonDecode(userStr);
-        final first = user['firstName'] ?? user['name'] ?? 'Admin';
-        if (mounted) setState(() => _adminName = first.toString().split(' ').first);
-      }
-    } catch (_) {}
+  Future<void> _addEmployee() async {
+    final added = await showAppSheet<bool>(
+      context,
+      (_) => const AddEmployeeSheet(),
+    );
+    if (added != true || !mounted) return;
+    showMessage(context, 'Employee added.');
+    _load();
   }
 
-  Future<void> _loadEmployees() async {
-    final data = await AdminApiService.getAllEmployees();
-    if (mounted) setState(() => _totalEmployees = data.length);
+  Future<void> _openRequest(StaffRequest request) async {
+    final changed = await showRequest(context, request, team: true);
+    if (changed && mounted) _load();
   }
 
-  Future<void> _loadLeaves() async {
-    final data = await AdminApiService.getAllLeaves();
-    final pending = data.where((l) {
-      final s = (l['status'] ?? '').toString().toUpperCase();
-      return s == 'PENDING' || s == 'AWAITING';
-    }).toList();
-    if (mounted) {
-      setState(() {
-        _pendingLeaves = pending.length;
-        _recentLeaves = data
-            .take(5)
-            .map((l) => Map<String, dynamic>.from(l as Map))
-            .toList();
-      });
-    }
+  Future<void> _push(Widget page) async {
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => page));
+    if (mounted) _load();
   }
 
-  Future<void> _loadAttendance() async {
-    final data = await AdminApiService.getAllAttendance();
-    final today = DateTime.now();
-    final presentCount = data.where((a) {
-      final dateStr = a['checkIn'] ?? a['date'] ?? a['createdAt'] ?? '';
-      if (dateStr.isEmpty) return false;
-      try {
-        final d = DateTime.parse(dateStr.toString()).toLocal();
-        return d.year == today.year && d.month == today.month && d.day == today.day;
-      } catch (_) {
-        return false;
-      }
-    }).length;
-    if (mounted) setState(() => _presentToday = presentCount);
-  }
-
-  Future<void> _loadWfh() async {
-    final data = await AdminApiService.getAllWfhRequests();
-    final pending = data.where((w) {
-      final s = (w['status'] ?? '').toString().toUpperCase();
-      return s == 'PENDING';
-    }).length;
-    if (mounted) setState(() => _pendingWfh = pending);
-  }
-
-  String _greeting() {
-    final h = DateTime.now().hour;
-    if (h < 12) return 'Good Morning';
-    if (h < 17) return 'Good Afternoon';
-    return 'Good Evening';
-  }
-
-  String _today() {
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    final now = DateTime.now();
-    return '${days[now.weekday - 1]}, ${now.day} ${months[now.month - 1]} ${now.year}';
-  }
+  static String _number(int? value) => value == null ? '–' : '$value';
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: kBg,
-      body: RefreshIndicator(
-        color: kPrimary,
-        onRefresh: _load,
-        child: CustomScrollView(
-          slivers: [
-            _buildAppBar(),
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 100),
-              sliver: SliverList(
-                delegate: SliverChildListDelegate([
-                  const SizedBox(height: 20),
-                  _buildStatsGrid(),
-                  const SizedBox(height: 24),
-                  _buildQuickActions(),
-                  const SizedBox(height: 24),
-                  _buildRecentLeaves(),
-                  const SizedBox(height: 24),
-                  _buildInsightBanner(),
-                ]),
-              ),
-            ),
-          ],
+  Widget build(BuildContext context) => HomePageFrame(
+    userName: _userName,
+    onRefresh: _load,
+    top: _buildToday(),
+    children: [
+      if (_error != null) InlineNote(_error!),
+      HomeShortcuts([
+        (
+          icon: Icons.person_add_rounded,
+          color: AppColors.primary,
+          label: 'Add person',
+          onTap: _addEmployee,
         ),
-      ),
-    );
-  }
-
-  SliverAppBar _buildAppBar() {
-    return SliverAppBar(
-      expandedHeight: 130,
-      pinned: true,
-      backgroundColor: kPrimary,
-      elevation: 0,
-      automaticallyImplyLeading: false,
-      flexibleSpace: FlexibleSpaceBar(
-        background: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              colors: [Color(0xFF2A4F65), kPrimary, Color(0xFF4D8AA8)],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-          ),
-          child: SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '${_greeting()}, $_adminName 👋',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 20,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            _today(),
-                            style: TextStyle(
-                              color: Colors.white.withValues(alpha: 0.75),
-                              fontSize: 13,
-                            ),
-                          ),
-                        ],
-                      ),
-                      Row(
-                        children: [
-                          GestureDetector(
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => const AdminAccessControlScreen()),
-                            ),
-                            child: Container(
-                              padding: const EdgeInsets.all(10),
-                              decoration: BoxDecoration(
-                                color: Colors.white.withValues(alpha: 0.15),
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                              child: const Icon(Iconsax.key, color: Colors.white, size: 20),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Container(
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            child: const Icon(Iconsax.notification, color: Colors.white, size: 20),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
+        (
+          icon: Iconsax.task_square5,
+          color: AppColors.warning,
+          label: 'Tasks',
+          onTap: () => _push(const TaskPage()),
         ),
-      ),
-    );
-  }
-
-  Widget _buildStatsGrid() {
-    final stats = [
-      _StatData('Total Employees', '$_totalEmployees', Iconsax.profile_2user, const Color(0xFF36617E), 'Team members'),
-      _StatData('Present Today', '$_presentToday', Iconsax.clock, const Color(0xFF10B981), 'Checked in'),
-      _StatData('Pending Leaves', '$_pendingLeaves', Iconsax.note, const Color(0xFFF59E0B), 'Awaiting review'),
-      _StatData('WFH Requests', '$_pendingWfh', Iconsax.home_2, const Color(0xFF8B5CF6), 'Pending approval'),
-    ];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text('Overview', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: kText)),
-        const SizedBox(height: 12),
-        _loading
-            ? const Center(child: Padding(padding: EdgeInsets.all(32), child: CircularProgressIndicator(color: kPrimary)))
-            : GridView.count(
-                crossAxisCount: 2,
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                crossAxisSpacing: 12,
-                mainAxisSpacing: 12,
-                childAspectRatio: 1.65,
-                children: stats.map((s) => _StatTile(data: s)).toList(),
-              ),
-      ],
-    );
-  }
-
-  Widget _buildQuickActions() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text('Quick Actions', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: kText)),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            _ActionTile(icon: Iconsax.user_add, label: 'Add Employee', color: kPrimary, onTap: () {}),
-            const SizedBox(width: 10),
-            _ActionTile(icon: Iconsax.document_text, label: 'View Leaves', color: const Color(0xFFF59E0B), onTap: () {}),
-            const SizedBox(width: 10),
-            _ActionTile(icon: Iconsax.clock, label: 'Attendance', color: const Color(0xFF10B981), onTap: () {}),
-            const SizedBox(width: 10),
-            _ActionTile(icon: Iconsax.chart, label: 'Reports', color: const Color(0xFF8B5CF6), onTap: () {}),
-          ],
+        (
+          icon: Iconsax.key5,
+          color: AppColors.accent,
+          label: 'Access',
+          onTap: () => _push(const AdminAccessControlScreen()),
         ),
-      ],
-    );
-  }
-
-  Widget _buildRecentLeaves() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            const Text('Recent Leave Requests', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: kText)),
-            if (_recentLeaves.isNotEmpty)
-              Text('${_recentLeaves.length} total', style: const TextStyle(fontSize: 13, color: kSubText)),
-          ],
+        (
+          icon: Icons.account_box_rounded,
+          color: AppColors.success,
+          label: 'My day',
+          onTap: () => _push(const DashboardPage()),
         ),
-        const SizedBox(height: 12),
-        if (_loading)
-          const SizedBox.shrink()
-        else if (_recentLeaves.isEmpty)
-          _EmptyCard(icon: Iconsax.note_remove, message: 'No leave requests yet')
-        else
-          Column(children: _recentLeaves.map(_buildLeaveItem).toList()),
-      ],
-    );
-  }
+      ]),
+      _buildWaiting(),
+    ],
+  );
 
-  Widget _buildLeaveItem(Map<String, dynamic> leave) {
-    final status = (leave['status'] ?? 'PENDING').toString().toUpperCase();
-    final empName = _getEmployeeName(leave);
-    final type = (leave['type'] ?? 'Leave').toString();
-    final start = _formatDate(leave['startDate']?.toString() ?? '');
-    Color statusColor;
-    if (status == 'APPROVED') {
-      statusColor = const Color(0xFF10B981);
-    } else if (status == 'DECLINED' || status == 'REJECTED') {
-      statusColor = const Color(0xFFEF4444);
-    } else {
-      statusColor = const Color(0xFFF59E0B);
-    }
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: kCard,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: kBorder),
-        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.03), blurRadius: 6)],
-      ),
-      child: Row(
-        children: [
-          AvatarInitials(name: empName, radius: 20),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(empName, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: kText)),
-                const SizedBox(height: 2),
-                Text('$type · $start', style: const TextStyle(fontSize: 12, color: kSubText)),
-              ],
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: statusColor.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Text(
-              status == 'AWAITING' ? 'PENDING' : status,
-              style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: statusColor),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildInsightBanner() {
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: [kPrimary.withValues(alpha: 0.08), kPrimary.withValues(alpha: 0.03)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: kPrimary.withValues(alpha: 0.2)),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Manage your team efficiently', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: kText)),
-                const SizedBox(height: 4),
-                Text('Review pending items and keep operations smooth.', style: TextStyle(fontSize: 12, color: Colors.grey.shade600, height: 1.4)),
-              ],
-            ),
-          ),
-          const SizedBox(width: 12),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(color: kPrimary, borderRadius: BorderRadius.circular(12)),
-            child: const Icon(Iconsax.chart_21, color: Colors.white, size: 22),
-          ),
-        ],
-      ),
-    );
-  }
-
-  String _getEmployeeName(Map<String, dynamic> leave) {
-    final emp = leave['employee'];
-    if (emp is Map) {
-      var name = '${emp['firstName'] ?? ''} ${emp['lastName'] ?? ''}'.trim();
-      if (name.isNotEmpty) return name;
-      final u = emp['user'];
-      if (u is Map) {
-        name = '${u['firstName'] ?? ''} ${u['lastName'] ?? ''}'.trim();
-        if (name.isNotEmpty) return name;
-        final un = u['name']?.toString().trim() ?? '';
-        if (un.isNotEmpty) return un;
-      }
-      return emp['name']?.toString() ?? emp['email']?.toString() ?? 'Employee';
-    }
-    return leave['employeeName']?.toString() ?? 'Employee';
-  }
-
-  String _formatDate(String raw) {
-    if (raw.isEmpty) return '--';
-    try {
-      final d = DateTime.parse(raw).toLocal();
-      const m = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-      return '${d.day} ${m[d.month - 1]}';
-    } catch (_) {
-      return raw;
-    }
-  }
-}
-
-class _StatData {
-  final String label;
-  final String value;
-  final IconData icon;
-  final Color color;
-  final String sub;
-  const _StatData(this.label, this.value, this.icon, this.color, this.sub);
-}
-
-class _StatTile extends StatelessWidget {
-  final _StatData data;
-  const _StatTile({required this.data});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: kCard,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: kBorder),
-        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.03), blurRadius: 6, offset: const Offset(0, 1))],
-      ),
+  Widget _buildToday() {
+    final team = _team;
+    final present = _present;
+    return HomeCard(
+      title: DateFormat('EEEE, d MMM').format(DateTime.now()),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(6),
-                decoration: BoxDecoration(
-                  color: data.color.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Icon(data.icon, color: data.color, size: 16),
+          HomeProgress(
+            value: team == null || team == 0 || present == null
+                ? 0
+                : (present / team).clamp(0, 1),
+            color: AppColors.success,
+            number: _number(present),
+            caption: 'of ${_number(team)} in',
+            facts: [
+              HomeFact(
+                Iconsax.people5,
+                AppColors.primary,
+                'Team',
+                _number(team),
               ),
-              Text(data.value, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: kText)),
+              HomeFact(
+                Iconsax.calendar_edit5,
+                AppColors.accent,
+                'On leave',
+                _number(_onLeave),
+              ),
             ],
           ),
-          const SizedBox(height: 4),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          Gap.l,
+          Row(
             children: [
-              Text(data.label, style: const TextStyle(fontSize: 10, color: kSubText, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
-              Text(data.sub, style: const TextStyle(fontSize: 9, color: kSubText), overflow: TextOverflow.ellipsis),
+              Expanded(
+                child: AppButton(
+                  'Team',
+                  kind: AppButtonKind.soft,
+                  onPressed: widget.onOpenTeam,
+                ),
+              ),
+              Gap.m,
+              Expanded(
+                child: AppButton(
+                  'Attendance',
+                  onPressed: widget.onOpenAttendance,
+                ),
+              ),
             ],
           ),
         ],
       ),
     );
   }
-}
 
-class _ActionTile extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final Color color;
-  final VoidCallback onTap;
-  const _ActionTile({required this.icon, required this.label, required this.color, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return Expanded(
-      child: Container(
-        decoration: BoxDecoration(
-          color: kCard,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: kBorder),
-          boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.03), blurRadius: 6)],
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(14),
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              onTap: onTap,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                child: Column(
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(color: color.withValues(alpha: 0.12), shape: BoxShape.circle),
-                      child: Icon(icon, color: color, size: 18),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      label,
-                      style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: kText),
-                      textAlign: TextAlign.center,
-                    ),
-                  ],
-                ),
-              ),
+  Widget _buildWaiting() {
+    final waiting = [...?_leaves, ...?_fromHome]
+      ..sort((a, b) => a.start.compareTo(b.start));
+    if (waiting.isEmpty) {
+      return HomeCard.message(
+        'Waiting for approval',
+        _loading
+            ? 'Loading...'
+            : _leaves == null || _fromHome == null
+            ? 'Requests are not available.'
+            : 'Nothing is waiting for you.',
+        action: 'See all',
+        onAction: widget.onOpenRequests,
+      );
+    }
+    return HomeCard(
+      title: 'Waiting for approval',
+      action: 'See all',
+      onAction: widget.onOpenRequests,
+      rows: true,
+      child: Column(
+        children: [
+          for (final request in waiting.take(5))
+            RequestRow(request, team: true, onTap: () => _openRequest(request)),
+          if (waiting.length > 5) ...[
+            Text(
+              '${waiting.length - 5} more in Requests',
+              style: AppText.caption,
             ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _EmptyCard extends StatelessWidget {
-  final IconData icon;
-  final String message;
-  const _EmptyCard({required this.icon, required this.message});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(28),
-      decoration: BoxDecoration(color: kCard, borderRadius: BorderRadius.circular(14), border: Border.all(color: kBorder)),
-      child: Center(
-        child: Column(
-          children: [
-            Icon(icon, color: kSubText, size: 32),
-            const SizedBox(height: 8),
-            Text(message, style: const TextStyle(color: kSubText, fontSize: 14)),
+            Gap.m,
           ],
-        ),
+        ],
       ),
     );
   }
